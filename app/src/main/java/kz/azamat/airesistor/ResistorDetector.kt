@@ -40,6 +40,7 @@ data class ResistorResult(
     val colors: List<String>, // краткие названия полос в порядке чтения
     val colorNames: List<String>, // полные названия цветов в порядке чтения
     val tolerancePercent: Double, // -1 = допуск не определён
+    val averageConfidence: Float, // средняя уверенность полос резистора
     val ohms: Double,
     val isTarget: Boolean // true для номинала 30..50 Ом
 )
@@ -124,7 +125,7 @@ class ResistorDetector private constructor(context: Context) {
     )
 
     private val confThreshold = 0.15f
-    private val iouThreshold = 0.35f
+    private val iouThreshold = 0.25f
     // Порог группировки полосок в один резистор: расстояние между центрами < 3.5 * средняя высота полосы.
     private val clusterDistanceFactor = 3.5f
 
@@ -210,31 +211,50 @@ class ResistorDetector private constructor(context: Context) {
             min(1f, cy + h / 2)
         )
 
-    private fun iou(a: RectF, b: RectF): Float {
-        val interLeft = max(a.left, b.left)
-        val interTop = max(a.top, b.top)
-        val interRight = min(a.right, b.right)
-        val interBottom = min(a.bottom, b.bottom)
-        if (interRight <= interLeft || interBottom <= interTop) return 0f
-        val inter = (interRight - interLeft) * (interBottom - interTop)
-        val areaA = (a.right - a.left) * (a.bottom - a.top)
-        val areaB = (b.right - b.left) * (b.bottom - b.top)
-        return inter / (areaA + areaB - inter)
-    }
-
     /**
-     * Class-aware NMS: подавляем перекрывающиеся боксы только внутри одного класса.
-     * Полосы разных цветов рядом не должны уничтожать друг друга.
+     * NMS с подавлением вложенных и горизонтально перекрывающихся рамок.
+     * 1) IoU > 0.25 — только внутри одного класса.
+     * 2) IoMin > 0.45 — независимо от класса (две полосы не могут занимать одно место).
+     * 3) Центры по X ближе половины меньшей ширины — оставляем более уверенный бокс.
      */
     private fun nms(bands: List<Band>): List<Band> {
         val sorted = bands.sortedByDescending { it.confidence }
         val kept = mutableListOf<Band>()
         for (b in sorted) {
-            if (kept.none { it.classIndex == b.classIndex && iou(it.rect, b.rect) > iouThreshold }) {
+            if (kept.none { shouldSuppress(it, b) }) {
                 kept.add(b)
             }
         }
         return kept
+    }
+
+    private fun shouldSuppress(a: Band, b: Band): Boolean {
+        val ra = a.rect
+        val rb = b.rect
+        val areaA = ra.width() * ra.height()
+        val areaB = rb.width() * rb.height()
+        val minArea = min(areaA, areaB)
+        if (minArea <= 0f) return true
+
+        val interLeft = max(ra.left, rb.left)
+        val interTop = max(ra.top, rb.top)
+        val interRight = min(ra.right, rb.right)
+        val interBottom = min(ra.bottom, rb.bottom)
+        val interW = interRight - interLeft
+        val interH = interBottom - interTop
+        val intersection = if (interW > 0f && interH > 0f) interW * interH else 0f
+        val union = areaA + areaB - intersection
+
+        val sameClass = a.classIndex == b.classIndex
+        if (sameClass && union > 0f && intersection / union > iouThreshold) return true
+        if (intersection / minArea > 0.45f) return true
+
+        // 1D-NMS по горизонтали: полосы идут последовательно и не перекрываются по X.
+        val minWidth = min(ra.width(), rb.width())
+        if (minWidth > 0f && abs(ra.centerX() - rb.centerX()) < 0.5f * minWidth) {
+            return true
+        }
+        return false
     }
 
     /**
@@ -348,20 +368,12 @@ class ResistorDetector private constructor(context: Context) {
                 val right  = (cx + bw / 2f).coerceIn(0f, 1f)
                 val bottom = (cy + bh / 2f).coerceIn(0f, 1f)
 
-                // Отсекаем вырожденные боксы (нулевая площадь) и артефакты-полосы у краёв кадра.
-                // Модель иногда выдаёт "black" на весь край кадра — это не полоска резистора.
+                // Жёсткий фильтр размеров одной цветовой полосы.
+                // Полоса всегда узкая: широкий бокс — это ложный захват всего корпуса резистора.
                 val boxW = right - left
                 val boxH = bottom - top
-                if (boxW <= 0.001f || boxH <= 0.001f) continue
-                val edgeVerticalStrip = boxH > 0.5f && boxW < 0.12f &&
-                    (left < 0.02f || right > 0.98f)
-                val edgeHorizontalStrip = boxW > 0.5f && boxH < 0.08f &&
-                    (top < 0.02f || bottom > 0.98f)
-                if (edgeVerticalStrip || edgeHorizontalStrip) continue
-
-                // Одна цветовая полоса не может занимать почти весь корпус резистора.
-                // Слишком широкий бокс — это ложное срабатывание на корпус целиком.
-                if (boxW > 0.30f) continue
+                if (boxW < 0.008f || boxH < 0.015f) continue
+                if (boxW > 0.14f || boxH > 0.35f) continue
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
@@ -475,6 +487,7 @@ class ResistorDetector private constructor(context: Context) {
         }
 
         val tolerance = tolerancePercent[ordered[size - 1].classIndex]
+        val averageConfidence = ordered.map { it.confidence.toDouble() }.average().toFloat()
         val isTarget = value in 30.0..50.0
         val rect = unionRect(ordered)
         return ResistorResult(
@@ -483,6 +496,7 @@ class ResistorDetector private constructor(context: Context) {
             colors = ordered.map { shortNames[it.classIndex] },
             colorNames = ordered.map { it.className },
             tolerancePercent = tolerance,
+            averageConfidence = averageConfidence,
             ohms = value,
             isTarget = isTarget
         )

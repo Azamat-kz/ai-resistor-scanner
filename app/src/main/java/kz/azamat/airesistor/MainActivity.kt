@@ -357,8 +357,10 @@ class MainActivity : AppCompatActivity() {
 
                     val manualCapture = pendingManualCapture
                     if (manualCapture) pendingManualCapture = false
-                    val autoCapture = results.isNotEmpty() &&
-                        System.nanoTime() >= resumeGraceUntilNs
+                    // Автозахват — только для 4/5 полос со средней уверенностью >= 0.35.
+                    val autoCapture = results.any {
+                        it.colors.size in 4..5 && it.averageConfidence >= 0.35f
+                    } && System.nanoTime() >= resumeGraceUntilNs
 
                     if (manualCapture || autoCapture) {
                         // Автозахват валидного резистора или ручная кнопка «СНЯТЬ».
