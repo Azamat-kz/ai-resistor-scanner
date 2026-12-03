@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.AttributeSet
 import android.view.View
 import androidx.core.graphics.withTranslation
+import java.util.Locale
 
 /**
  * Наложение поверх камеры: рамки вокруг найденных резисторов и подписи nominal + цвета полосок.
@@ -31,6 +33,7 @@ class OverlayView @JvmOverloads constructor(
     private var rawBands: List<Band> = emptyList()
     private var debugInfo: String = ""
     private var fps: String = ""
+    private var clusterSizes: List<Int> = emptyList()
     // Размеры кадра после поворота (до ресайза в модель), для корректного перевода
     // нормализованных координат 0..1 в пиксели экрана с учётом FILL_CENTER.
     private var imageWidth: Int = 640
@@ -70,11 +73,41 @@ class OverlayView @JvmOverloads constructor(
     private var hudLayout: StaticLayout? = null
     private var hudLayoutKey: String = ""
 
-    fun setResults(list: List<ResistorResult>?, debug: String?, raw: List<Band>?,
-                   imageWidth: Int, imageHeight: Int) {
+    /** Крупная карточка распознанного номинала внизу экрана. */
+    private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 0, 0, 0)
+    }
+    private val cardNominalPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 60f
+        typeface = Typeface.DEFAULT_BOLD
+        setShadowLayer(6f, 2f, 2f, Color.BLACK)
+    }
+    private val cardColorsPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 235, 120)
+        textSize = 30f
+        typeface = Typeface.DEFAULT
+        setShadowLayer(4f, 1f, 1f, Color.BLACK)
+    }
+    private val cardHintPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 38f
+        typeface = Typeface.DEFAULT_BOLD
+        setShadowLayer(4f, 1f, 1f, Color.BLACK)
+    }
+
+    fun setResults(
+        list: List<ResistorResult>?,
+        debug: String?,
+        raw: List<Band>?,
+        imageWidth: Int,
+        imageHeight: Int,
+        clusterSizes: List<Int> = emptyList()
+    ) {
         results = list ?: emptyList()
         rawBands = raw ?: emptyList()
         debugInfo = debug ?: ""
+        this.clusterSizes = clusterSizes
         this.imageWidth = imageWidth.coerceAtLeast(1)
         this.imageHeight = imageHeight.coerceAtLeast(1)
         invalidate()
@@ -109,7 +142,7 @@ class OverlayView @JvmOverloads constructor(
         }
 
         // === Перевод нормализованных координат 0..1 в пиксели экрана с учётом
-        //     PreviewView scaleType=fitCenter (FILL_CENTER) ===
+        //     PreviewView scaleType=fillCenter (FILL_CENTER) ===
         val scale = maxOf(w / imageWidth.toFloat(), h / imageHeight.toFloat())
         val scaledW = imageWidth.toFloat() * scale
         val scaledH = imageHeight.toFloat() * scale
@@ -157,6 +190,84 @@ class OverlayView @JvmOverloads constructor(
             } catch (e: Exception) {
                 // Пропускаем битый элемент, не падаем целиком
             }
+        }
+
+        // === Крупная карточка с номиналом и цветами полос ===
+        drawReadoutCard(canvas, w, h)
+    }
+
+    /**
+     * Крупно показывает распознанный номинал и порядок цветов.
+     * Если полос меньше 4, подсказывает, сколько полос найдено.
+     */
+    private fun drawReadoutCard(canvas: Canvas, w: Float, h: Float) {
+        val result = results.firstOrNull()
+        val largestCluster = clusterSizes.maxOrNull() ?: 0
+        if (result == null && largestCluster == 0) return
+
+        val margin = 24f
+        val left = margin
+        val right = w - margin
+        val innerPadding = 28f
+        val cardBottom = h - 410f
+        if (cardBottom < 200f) return
+
+        if (result != null) {
+            val cardTop = cardBottom - 210f
+            if (cardTop < 140f) return
+            canvas.drawRoundRect(left, cardTop, right, cardBottom, 24f, 24f, cardBgPaint)
+
+            val toleranceText = if (result.tolerancePercent >= 0.0) {
+                " ±" + formatTolerance(result.tolerancePercent) + "%"
+            } else {
+                ""
+            }
+            val title = result.nominalText + toleranceText
+            cardNominalPaint.textSize = 60f
+            val maxTitleWidth = right - left - innerPadding * 2
+            while (cardNominalPaint.measureText(title) > maxTitleWidth &&
+                cardNominalPaint.textSize > 30f
+            ) {
+                cardNominalPaint.textSize -= 2f
+            }
+            canvas.drawText(title, left + innerPadding, cardTop + 82f, cardNominalPaint)
+
+            val colorsLine = "Полосы: " + result.colorNames.joinToString(" → ")
+            cardColorsPaint.textSize = 30f
+            while (cardColorsPaint.measureText(colorsLine) > maxTitleWidth &&
+                cardColorsPaint.textSize > 18f
+            ) {
+                cardColorsPaint.textSize -= 1f
+            }
+            canvas.drawText(colorsLine, left + innerPadding, cardTop + 150f, cardColorsPaint)
+        } else {
+            val cardTop = cardBottom - 150f
+            if (cardTop < 140f) return
+            canvas.drawRoundRect(left, cardTop, right, cardBottom, 24f, 24f, cardBgPaint)
+
+            val title = "Полос: $largestCluster (нужно 4 или 5)"
+            cardHintPaint.textSize = 38f
+            val maxTitleWidth = right - left - innerPadding * 2
+            while (cardHintPaint.measureText(title) > maxTitleWidth &&
+                cardHintPaint.textSize > 22f
+            ) {
+                cardHintPaint.textSize -= 1f
+            }
+            canvas.drawText(title, left + innerPadding, cardTop + 64f, cardHintPaint)
+
+            cardColorsPaint.textSize = 28f
+            canvas.drawText(
+                "Наведите камеру ровно на резистор",
+                left + innerPadding, cardTop + 112f, cardColorsPaint
+            )
+        }
+    }
+
+    private fun formatTolerance(value: Double): String {
+        return when {
+            value % 1.0 == 0.0 -> String.format(Locale.US, "%.0f", value)
+            (value * 10.0) % 1.0 == 0.0 -> String.format(Locale.US, "%.1f", value)
+            else -> String.format(Locale.US, "%.2f", value)
         }
     }
 }

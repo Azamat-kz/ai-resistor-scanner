@@ -242,6 +242,8 @@ class MainActivity : AppCompatActivity() {
                     val detector = ResistorDetector.get(this@MainActivity)
                     val results = detector.detect(frameBitmap)
                     val debugInfo = detector.lastDebugInfo
+                    val rawBands = detector.lastRawBands
+                    val clusterSizes = detector.lastClusterSizes
                     val imgW = frameBitmap.width
                     val imgH = frameBitmap.height
                     val fpsText = "%.1f".format(Locale.US, smoothFps)
@@ -249,7 +251,9 @@ class MainActivity : AppCompatActivity() {
                     // Один post на кадр: FPS, результаты, отладочная строка и размеры кадра.
                     overlayView.post {
                         overlayView.setFps(fpsText)
-                        overlayView.setResults(results, debugInfo, detector.lastRawBands, imgW, imgH)
+                        overlayView.setResults(
+                            results, debugInfo, rawBands, imgW, imgH, clusterSizes
+                        )
                     }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)

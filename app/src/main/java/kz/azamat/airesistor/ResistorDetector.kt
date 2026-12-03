@@ -38,8 +38,10 @@ data class ResistorResult(
     val rect: RectF,
     val nominalText: String,
     val colors: List<String>, // краткие названия полос в порядке чтения
+    val colorNames: List<String>, // полные названия цветов в порядке чтения
+    val tolerancePercent: Double, // -1 = допуск не определён
     val ohms: Double,
-    val isTarget: Boolean // true для номинала 32..48 Ом
+    val isTarget: Boolean // true для номинала 30..50 Ом
 )
 
 /**
@@ -104,8 +106,25 @@ class ResistorDetector private constructor(context: Context) {
         1e4    // yellow  x10 000
     )
 
+    // Допуск, % по цвету последней полосы (-1 = не применимо).
+    // Порядок классов: black, blue, brown, gold, green, grey, orange, purple, red, silver, white, yellow.
+    private val tolerancePercent = doubleArrayOf(
+        -1.0, // black
+        0.25, // blue
+        1.0,  // brown
+        5.0,  // gold
+        0.5,  // green
+        0.05, // grey
+        -1.0, // orange
+        0.1,  // purple
+        2.0,  // red
+        10.0, // silver
+        -1.0, // white
+        -1.0  // yellow
+    )
+
     private val confThreshold = 0.15f
-    private val iouThreshold = 0.45f
+    private val iouThreshold = 0.35f
     // Порог группировки полосок в один резистор: расстояние между центрами < 3.5 * средняя высота полосы.
     private val clusterDistanceFactor = 3.5f
 
@@ -115,6 +134,10 @@ class ResistorDetector private constructor(context: Context) {
 
     /** Детекции полос после NMS для отрисовки жёлтым на экране (без дублей и мусорных боксов). */
     var lastRawBands: List<Band> = emptyList()
+        private set
+
+    /** Размеры кластеров (сколько полос попало в каждый резистор) для подсказки в UI. */
+    var lastClusterSizes: List<Int> = emptyList()
         private set
 
     companion object {
@@ -199,12 +222,15 @@ class ResistorDetector private constructor(context: Context) {
         return inter / (areaA + areaB - inter)
     }
 
-    /** NMS по Intersection-over-Union (независимо от класса). */
+    /**
+     * Class-aware NMS: подавляем перекрывающиеся боксы только внутри одного класса.
+     * Полосы разных цветов рядом не должны уничтожать друг друга.
+     */
     private fun nms(bands: List<Band>): List<Band> {
         val sorted = bands.sortedByDescending { it.confidence }
         val kept = mutableListOf<Band>()
         for (b in sorted) {
-            if (kept.none { iou(it.rect, b.rect) > iouThreshold }) {
+            if (kept.none { it.classIndex == b.classIndex && iou(it.rect, b.rect) > iouThreshold }) {
                 kept.add(b)
             }
         }
@@ -251,6 +277,9 @@ class ResistorDetector private constructor(context: Context) {
      * @return результаты в нормализованных координатах [0..1], готовые для OverlayView.
      */
     fun detect(bitmap: Bitmap): List<ResistorResult> {
+        // Не оставляем данные прошлого кадра, если текущий кадр обработать не удалось.
+        lastRawBands = emptyList()
+        lastClusterSizes = emptyList()
         return try {
             inputBuffer.rewind()
 
@@ -302,12 +331,14 @@ class ResistorDetector private constructor(context: Context) {
                 var bw = if (isChannelsFirst) data[2][boxIdx] else data[boxIdx][2]
                 var bh = if (isChannelsFirst) data[3][boxIdx] else data[boxIdx][3]
 
-                // Нормализация всех 4 значений: если хоть одно в пикселях (>1.0), делим все на 640f.
+                // Нормализация всех 4 значений: если хоть одно в пикселях (>1.0),
+                // делим на размер входа модели: cx/w — на ширину, cy/h — на высоту (640x640).
                 if (cx > 1.0f || cy > 1.0f || bw > 1.0f || bh > 1.0f) {
-                    cx /= 640f
-                    cy /= 640f
-                    bw /= 640f
-                    bh /= 640f
+                    val size = inputSize.toFloat()
+                    cx /= size
+                    cy /= size
+                    bw /= size
+                    bh /= size
                 }
 
                 // left/top/right/bottom в нормализованных координатах [0..1].
@@ -327,6 +358,10 @@ class ResistorDetector private constructor(context: Context) {
                 val edgeHorizontalStrip = boxW > 0.5f && boxH < 0.08f &&
                     (top < 0.02f || bottom > 0.98f)
                 if (edgeVerticalStrip || edgeHorizontalStrip) continue
+
+                // Одна цветовая полоса не может занимать почти весь корпус резистора.
+                // Слишком широкий бокс — это ложное срабатывание на корпус целиком.
+                if (boxW > 0.35f) continue
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
@@ -360,6 +395,7 @@ class ResistorDetector private constructor(context: Context) {
             val firstDetection = kept.firstOrNull()
 
             val clusters = cluster(kept)
+            lastClusterSizes = clusters.map { it.size }
 
             val results = mutableListOf<ResistorResult>()
             for (clusterBands in clusters) {
@@ -399,12 +435,16 @@ class ResistorDetector private constructor(context: Context) {
 
     /** Сборка номинала из отсортированных полосок одного резистора. */
     private fun buildResistor(bands: List<Band>): ResistorResult? {
-        // Определяем длинную ось и сортируем полоски вдоль неё.
-        val widthAvg = bands.map { it.rect.width().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
-        val heightAvg = bands.map { it.rect.height().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
-        val ordered = when {
-            widthAvg > heightAvg -> bands.sortedBy { it.rect.centerX() }.toMutableList()
-            else -> bands.sortedBy { it.rect.centerY() }.toMutableList()
+        // Сортируем вдоль доминирующей оси. Для обычного горизонтального резистора —
+        // слева направо по centerX; для вертикального — сверху вниз по centerY.
+        val minX = bands.minOf { it.rect.centerX() }
+        val maxX = bands.maxOf { it.rect.centerX() }
+        val minY = bands.minOf { it.rect.centerY() }
+        val maxY = bands.maxOf { it.rect.centerY() }
+        val ordered = if (maxX - minX >= maxY - minY) {
+            bands.sortedBy { it.rect.centerX() }.toMutableList()
+        } else {
+            bands.sortedBy { it.rect.centerY() }.toMutableList()
         }
 
         // Если первая полоска — золото/серебро (допуск), читаем резистор с другого конца.
@@ -424,22 +464,28 @@ class ResistorDetector private constructor(context: Context) {
         if (m <= 0) return null
 
         val value: Double
-        val colors = mutableListOf<String>()
         if (size == 4) {
             // 4 полоски: цифра, цифра, множитель, допуск.
             value = (d1 * 10 + d2) * m
-            for (b in ordered) colors.add(shortNames[b.classIndex])
         } else {
             // 5 полосок: цифра, цифра, цифра, множитель, допуск.
             val d3 = digit[ordered[2].classIndex]
             if (d3 < 0) return null
             value = (d1 * 100 + d2 * 10 + d3) * m
-            for (b in ordered) colors.add(shortNames[b.classIndex])
         }
 
-        val isTarget = value in 32.0..48.0
+        val tolerance = tolerancePercent[ordered[size - 1].classIndex]
+        val isTarget = value in 30.0..50.0
         val rect = unionRect(ordered)
-        return ResistorResult(rect, formatNominal(value), colors, value, isTarget)
+        return ResistorResult(
+            rect = rect,
+            nominalText = formatNominal(value),
+            colors = ordered.map { shortNames[it.classIndex] },
+            colorNames = ordered.map { it.className },
+            tolerancePercent = tolerance,
+            ohms = value,
+            isTarget = isTarget
+        )
     }
 
     private fun unionRect(bands: List<Band>): RectF {
@@ -459,9 +505,9 @@ class ResistorDetector private constructor(context: Context) {
 
     private fun formatNominal(ohms: Double): String {
         return when {
-            ohms >= 1e6 -> "%.2f МОм".format(ohms / 1e6)
-            ohms >= 1e3 -> "%.2f кОм".format(ohms / 1e3)
-            else -> "%.2f Ом".format(ohms)
+            ohms >= 1e6 -> String.format(Locale.US, "%.2f МОм", ohms / 1e6)
+            ohms >= 1e3 -> String.format(Locale.US, "%.2f кОм", ohms / 1e3)
+            else -> String.format(Locale.US, "%.2f Ом", ohms)
         }
     }
 
