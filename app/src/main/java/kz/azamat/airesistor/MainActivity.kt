@@ -175,9 +175,11 @@ class MainActivity : AppCompatActivity() {
             imageAnalysis.setAnalyzer(executor) { proxy ->
                 var bitmap: Bitmap? = null
                 try {
-                    // FPS подсчёт (сглаженный, через elapsedRealtime) в начале кадра.
+                    // FPS подсчёт (сглаженный, через elapsedRealtime).
                     val nowMs = SystemClock.elapsedRealtime()
-                    if (lastFrameTimeMs > 0L) {
+                    if (lastFrameTimeMs == 0L) {
+                        lastFrameTimeMs = nowMs
+                    } else {
                         val dt = (nowMs - lastFrameTimeMs).coerceAtLeast(1L)
                         val instantFps = 1000f / dt
                         smoothFps = if (smoothFps == 0f) instantFps else (smoothFps * 0.8f + instantFps * 0.2f)
@@ -204,7 +206,9 @@ class MainActivity : AppCompatActivity() {
                     val detector = ResistorDetector.get(this@MainActivity)
                     val results = detector.detect(rotatedBitmap)
                     val debugInfo = detector.lastDebugInfo
-                    overlayView.post { overlayView.setResults(results, debugInfo, detector.lastRawBands) }
+                    val imgW = rotatedBitmap.width
+                    val imgH = rotatedBitmap.height
+                    overlayView.post { overlayView.setResults(results, debugInfo, detector.lastRawBands, imgW, imgH) }
                     overlayView.post { overlayView.setFps("${"%.1f".format(smoothFps)}") }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)

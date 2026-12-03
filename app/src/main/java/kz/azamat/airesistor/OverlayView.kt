@@ -31,6 +31,10 @@ class OverlayView @JvmOverloads constructor(
     private var rawBands: List<Band> = emptyList()
     private var debugInfo: String = ""
     private var fps: String = ""
+    // Размеры кадра после поворота (до ресайза в модель), для корректного перевода
+    // нормализованных координат 0..1 в пиксели экрана с учётом FILL_CENTER.
+    private var imageWidth: Int = 640
+    private var imageHeight: Int = 640
 
     private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.GREEN // ярко-зелёный для целевого диапазона
@@ -63,10 +67,13 @@ class OverlayView @JvmOverloads constructor(
         setShadowLayer(2f, 1f, 1f, Color.BLACK)
     }
 
-    fun setResults(list: List<ResistorResult>?, debug: String?, raw: List<Band>?) {
+    fun setResults(list: List<ResistorResult>?, debug: String?, raw: List<Band>?,
+                   imageWidth: Int, imageHeight: Int) {
         results = list ?: emptyList()
         rawBands = raw ?: emptyList()
         debugInfo = debug ?: ""
+        this.imageWidth = imageWidth.coerceAtLeast(1)
+        this.imageHeight = imageHeight.coerceAtLeast(1)
         invalidate()
     }
 
@@ -98,17 +105,30 @@ class OverlayView @JvmOverloads constructor(
             staticLayout.draw(this)
         }
 
+        // === Перевод нормализованных координат 0..1 в пиксели экрана с учётом
+        //     PreviewView scaleType=fitCenter (FILL_CENTER) ===
+        val scale = maxOf(w / imageWidth.toFloat(), h / imageHeight.toFloat())
+        val scaledW = imageWidth.toFloat() * scale
+        val scaledH = imageHeight.toFloat() * scale
+        val offsetX = (w - scaledW) / 2f
+        val offsetY = (h - scaledH) / 2f
+
+        fun toScreenLeft(v: Float) = v * imageWidth.toFloat() * scale + offsetX
+        fun toScreenTop(v: Float) = v * imageHeight.toFloat() * scale + offsetY
+        fun toScreenRight(v: Float) = v * imageWidth.toFloat() * scale + offsetX
+        fun toScreenBottom(v: Float) = v * imageHeight.toFloat() * scale + offsetY
+
         // === Рисуем сырые полосы жёлтыми тонкими рамками (отладка нейросети) ===
         for (band in rawBands) {
             try {
                 val rect = band.rect
-                val left = (rect.left.coerceIn(0f, 1f)) * w
-                val top = (rect.top.coerceIn(0f, 1f)) * h
-                val right = (rect.right.coerceIn(0f, 1f)) * w
-                val bottom = (rect.bottom.coerceIn(0f, 1f)) * h
-                if (right <= left || bottom <= top) continue
-                canvas.drawRect(left, top, right, bottom, rawBandPaint)
-                canvas.drawText(band.className, left, maxOf(top - 6f, 14f), textPaint)
+                val screenLeft = toScreenLeft(rect.left.coerceIn(0f, 1f))
+                val screenTop = toScreenTop(rect.top.coerceIn(0f, 1f))
+                val screenRight = toScreenRight(rect.right.coerceIn(0f, 1f))
+                val screenBottom = toScreenBottom(rect.bottom.coerceIn(0f, 1f))
+                if (screenRight <= screenLeft || screenBottom <= screenTop) continue
+                canvas.drawRect(screenLeft, screenTop, screenRight, screenBottom, rawBandPaint)
+                canvas.drawText(band.className, screenLeft, maxOf(screenTop - 6f, 14f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент
             }
@@ -119,18 +139,18 @@ class OverlayView @JvmOverloads constructor(
             try {
                 val rect = res.rect ?: continue
                 // Валидация координат — отсекаем значения вне [0..1]
-                val left = (rect.left.coerceIn(0f, 1f)) * w
-                val top = (rect.top.coerceIn(0f, 1f)) * h
-                val right = (rect.right.coerceIn(0f, 1f)) * w
-                val bottom = (rect.bottom.coerceIn(0f, 1f)) * h
-                if (right <= left || bottom <= top) continue
+                val screenLeft = toScreenLeft(rect.left.coerceIn(0f, 1f))
+                val screenTop = toScreenTop(rect.top.coerceIn(0f, 1f))
+                val screenRight = toScreenRight(rect.right.coerceIn(0f, 1f))
+                val screenBottom = toScreenBottom(rect.bottom.coerceIn(0f, 1f))
+                if (screenRight <= screenLeft || screenBottom <= screenTop) continue
 
                 val paint = if (res.isTarget) targetPaint else otherPaint
-                canvas.drawRect(left, top, right, bottom, paint)
+                canvas.drawRect(screenLeft, screenTop, screenRight, screenBottom, paint)
 
                 val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
                     (if (res.isTarget) " ЦЕЛЬ" else "")
-                canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
+                canvas.drawText(label, screenLeft, maxOf(screenTop - 8f, 14f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент, не падаем целиком
             }
