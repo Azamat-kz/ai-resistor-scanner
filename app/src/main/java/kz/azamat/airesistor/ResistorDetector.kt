@@ -12,6 +12,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.Tensor
 
 /**
  * Одна найденная цветная полоска.
@@ -63,10 +64,10 @@ class ResistorDetector private constructor(context: Context) {
             .order(java.nio.ByteOrder.nativeOrder())
 
     /** Входной и выходной тензоры модели (инициализируются в init). */
-    private lateinit var inTensor: Interpreter.Tensor
-    private lateinit var outTensor: Interpreter.Tensor
-    private lateinit var outShape: LongArray
-    private lateinit var outNumElements: Long
+    private lateinit var inTensor: Tensor
+    private lateinit var outTensor: Tensor
+    private lateinit var outShape: IntArray
+    private var outNumElements: Long = 0
     private lateinit var outputBuffer: ByteBuffer
     private lateinit var outputArray: FloatArray
 
@@ -139,12 +140,12 @@ class ResistorDetector private constructor(context: Context) {
         inTensor = interpreter.getInputTensor(0)
         outTensor = interpreter.getOutputTensor(0)
         outShape = outTensor.shape()
-        outNumElements = outShape.reduce { acc, i -> acc * i }
+        outNumElements = outShape.fold(1L) { acc, i -> acc * i }
         outputBuffer = ByteBuffer.allocateDirect(outTensor.numBytes()).order(ByteOrder.nativeOrder())
         outputArray = FloatArray(outNumElements.toInt())
 
         // Проверка входного тензора модели.
-        val inShape = inTensor.shape().map { it.toInt() }.toIntArray()
+        val inShape = inTensor.shape().map { v -> v.toInt() }.toIntArray()
         val inType = inTensor.dataType()
         Log.d("AiResistor", "Input tensor shape: ${inShape.contentToString()}, type: $inType")
         if (inType != org.tensorflow.lite.DataType.FLOAT32) {

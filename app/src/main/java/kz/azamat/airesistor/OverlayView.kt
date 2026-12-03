@@ -108,7 +108,7 @@ class OverlayView @JvmOverloads constructor(
                 val bottom = (rect.bottom.coerceIn(0f, 1f)) * h
                 if (right <= left || bottom <= top) continue
                 canvas.drawRect(left, top, right, bottom, rawBandPaint)
-                canvas.drawText(band.className, left, maxOf(top - 6f, 14f + hudHeight), textPaint)
+                canvas.drawText(band.className, left, maxOf(top - 6f, 14f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент
             }
@@ -130,7 +130,7 @@ class OverlayView @JvmOverloads constructor(
 
                 val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
                     (if (res.isTarget) " ЦЕЛЬ" else "")
-                canvas.drawText(label, left, maxOf(top - 8f, 14f + hudHeight), textPaint)
+                canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент, не падаем целиком
             }
