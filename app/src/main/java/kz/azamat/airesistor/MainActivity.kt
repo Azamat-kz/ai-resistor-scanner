@@ -16,15 +16,20 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
@@ -655,47 +660,91 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBandEditor(res: ResistorResult) {
-        val current = currentMeasurements.firstOrNull { it.index == res.index } ?: res
+        val index = res.index
+        val current = currentMeasurements.firstOrNull { it.index == index } ?: res
         if (current.bands.isEmpty()) {
             Toast.makeText(
                 this, "У резистора #${current.index} нет полос для правки", Toast.LENGTH_SHORT
             ).show()
             return
         }
-        val labels = current.bands.mapIndexed { i, band ->
-            "Полоса ${i + 1}: ${band.className}"
-        }.toTypedArray()
+
+        val density = resources.displayMetrics.density
+        fun dp(value: Int) = (value * density).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+        }
+
+        val nominalView = TextView(this).apply {
+            text = current.nominalText
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        }
+        container.addView(nominalView)
+
+        current.bands.forEachIndexed { bandIndex, band ->
+            val row = Button(this).apply {
+                text = "Полоса ${bandIndex + 1}: ${band.className.uppercase()}"
+                textSize = 14f
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+            row.setOnClickListener {
+                showColorPicker(index, bandIndex) { colorName ->
+                    val updated = updateBandColor(index, bandIndex, colorName)
+                        ?: return@showColorPicker
+                    nominalView.text = updated.nominalText
+                    val updatedBand = updated.bands.getOrNull(bandIndex)
+                    if (updatedBand != null) {
+                        row.text = "Полоса ${bandIndex + 1}: ${updatedBand.className.uppercase()}"
+                    }
+                }
+            }
+            container.addView(row)
+        }
+
+        val scroll = ScrollView(this).apply { addView(container) }
         AlertDialog.Builder(this)
             .setTitle("Правка полос #${current.index}")
-            .setMessage(current.nominalText)
-            .setItems(labels) { _, which ->
-                showColorPicker(current.index, which)
-            }
+            .setView(scroll)
             .setPositiveButton("Сохранить в датасет") { _, _ ->
-                saveDataset(current)
+                val latest = currentMeasurements.firstOrNull { it.index == index } ?: current
+                saveDataset(latest)
             }
             .setNegativeButton("Закрыть", null)
             .show()
     }
 
-    private fun showColorPicker(index: Int, bandIndex: Int) {
+    private fun showColorPicker(index: Int, bandIndex: Int, onSelected: (String) -> Unit) {
         val current = currentMeasurements.firstOrNull { it.index == index } ?: return
         if (bandIndex !in current.bands.indices) return
         val colors = BandColors.editorNames.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("Полоса ${bandIndex + 1}: ${current.bands[bandIndex].className}")
-            .setItems(colors) { _, which ->
-                applyBandColor(index, bandIndex, colors[which])
-            }
+            .setTitle(
+                "Полоса ${bandIndex + 1}: ${current.bands[bandIndex].className.uppercase()}"
+            )
+            .setItems(colors) { _, which -> onSelected(colors[which]) }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    private fun applyBandColor(index: Int, bandIndex: Int, colorName: String) {
-        val current = currentMeasurements.firstOrNull { it.index == index } ?: return
-        if (bandIndex !in current.bands.indices) return
+    private fun updateBandColor(
+        index: Int,
+        bandIndex: Int,
+        colorName: String
+    ): ResistorResult? {
+        val current = currentMeasurements.firstOrNull { it.index == index } ?: return null
+        if (bandIndex !in current.bands.indices) return null
         val classIndex = BandColors.classIndex(colorName)
-        if (classIndex < 0) return
+        if (classIndex < 0) return null
 
         val editedBands = current.bands.toMutableList()
         editedBands[bandIndex] = editedBands[bandIndex].copy(
@@ -720,7 +769,7 @@ class MainActivity : AppCompatActivity() {
         if (width != null && height != null) {
             overlayView.setFrozenMeasurements(currentMeasurements, width, height)
         }
-        showBandEditor(updated)
+        return updated
     }
 
     private fun saveDataset(res: ResistorResult) {

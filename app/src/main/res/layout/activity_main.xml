@@ -42,27 +42,12 @@
             android:max="10"
             android:progress="1" />
 
-        <LinearLayout
+        <Button
+            android:id="@+id/btnCapture"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/torchButton"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="@string/torch_off" />
-
-            <Button
-                android:id="@+id/btnCapture"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:text="@string/capture" />
-        </LinearLayout>
+            android:text="@string/capture" />
     </LinearLayout>
 
     <!-- Действия на замороженном кадре -->
@@ -93,5 +78,23 @@
             android:text="@string/next_resistor"
             android:textSize="16sp" />
     </LinearLayout>
+
+    <!-- Фонарь всегда доступен в правом верхнем углу, в том числе на стоп-кадре -->
+    <Button
+        android:id="@+id/torchButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="56dp"
+        android:layout_marginEnd="12dp"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="6dp"
+        android:text="@string/torch_off"
+        android:textSize="12sp"
+        android:visibility="visible" />
 
 </FrameLayout>
