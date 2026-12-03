@@ -6,13 +6,13 @@ import android.graphics.RectF
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.Tensor
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * Одна найденная цветная полоска.
@@ -45,12 +45,10 @@ data class ResistorResult(
  * Детектор номиналов резисторов на TensorFlow Lite.
  *
  * Модель: resistor_model.tflite (YOLOv11).
- *   Вход:  640x640 RGB, float32, диапазон [0..1].
- *   Выход: 12 классов по порядку: black, blue, brown, gold, green, grey,
- *          orange, purple, red, silver, white, yellow.
+ *   Вход:  [1, 3, 640, 640] NCHW FLOAT32, диапазон [0..1].
+ *   Выход: [1, 16, 8400] FLOAT32 — каналы 0..3 = cx, cy, w, h; каналы 4..15 = 12 классов.
  *
- * Формат выхода адаптивный: [1, 16, N] (channels-first) или [1, N, 16] (channels-last),
- * где первые 4 канала — cx, cy, w, h, следующие 12 — вероятности классов.
+ * Формат выхода адаптивный: [1, 16, N] (channels-first) или [1, N, 16] (channels-last).
  */
 class ResistorDetector private constructor(context: Context) {
 
@@ -59,19 +57,24 @@ class ResistorDetector private constructor(context: Context) {
     private val numClasses = 12
     private val numAttrs = 4 + numClasses // cx, cy, w, h + 12 оценок
 
+    // Входной буфер NCHW: [1, 3, 640, 640] — сначала весь канал R, затем весь G, затем весь B.
     private val inputBuffer =
-        java.nio.ByteBuffer.allocateDirect(1 * inputSize * inputSize * 3 * 4)
-            .order(java.nio.ByteOrder.nativeOrder())
+        ByteBuffer.allocateDirect(1 * 3 * inputSize * inputSize * 4)
+            .order(ByteOrder.nativeOrder())
 
     /** Входной и выходной тензоры модели (инициализируются в init). */
     private lateinit var inTensor: Tensor
     private lateinit var outTensor: Tensor
     private lateinit var outShape: IntArray
 
+    // Планировка выходного тензора.
     private val numChannels: Int
     private val numBoxes: Int
     private val isChannelsFirst: Boolean
-    private val outputArray: FloatArray
+
+    // Выходной буфер 3D: [1, 16, 8400] — соответствует форме тензора TFLite, чтобы избежать
+    // ошибки "Cannot copy from a TensorFlowLite tensor ... to a Java object with shape [134400]".
+    private val outputBuffer: Array<Array<FloatArray>>
 
     // 12 классов в том же порядке, что и на выходе модели.
     private val classNames = listOf(
@@ -135,6 +138,7 @@ class ResistorDetector private constructor(context: Context) {
         val options = Interpreter.Options().apply {
             setNumThreads(4)
             setUseNNAPI(true)
+            setUseXNNPACK(true)
         }
         interpreter = Interpreter(modelFile, options)
 
@@ -144,12 +148,14 @@ class ResistorDetector private constructor(context: Context) {
         outShape = outTensor.shape().map { v -> v.toInt() }.toIntArray()
 
         // Определяем планировку тензора: channels-first [1, C, N] или channels-last [1, N, C].
-        isChannelsFirst = outShape[1] < outShape[2]
+        isChannelsFirst = outShape.size >= 3 && outShape[1] < outShape[2]
         numChannels = if (isChannelsFirst) outShape[1] else outShape[2]
         numBoxes = if (isChannelsFirst) outShape[2] else outShape[1]
-        outputArray = FloatArray(numChannels * numBoxes)
 
-        Log.d("AiResistor", "Output tensor shape: [${outShape.contentToString()}], channelsFirst=$isChannelsFirst, numChannels=$numChannels, numBoxes=$numBoxes, outputArray size=${outputArray.size}")
+        // Выходной буфер 3D: [1, numChannels, numBoxes] — строго под форму тензора TFLite.
+        outputBuffer = Array(1) { Array(numChannels) { FloatArray(numBoxes) } }
+
+        Log.d("AiResistor", "Output tensor shape: [${outShape.contentToString()}], channelsFirst=$isChannelsFirst, numChannels=$numChannels, numBoxes=$numBoxes")
 
         // Проверка входного тензора модели.
         val inShape = inTensor.shape().map { v -> v.toInt() }.toIntArray()
@@ -158,8 +164,8 @@ class ResistorDetector private constructor(context: Context) {
         if (inType != org.tensorflow.lite.DataType.FLOAT32) {
             Log.w("AiResistor", "Unexpected input data type: $inType, expected FLOAT32")
         }
-        if (inputSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
-            Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,640,640,3]")
+        if (inShape.size != 4 || inShape[0] != 1 || inShape[1] != 3 || inShape[2] != 640 || inShape[3] != 640) {
+            Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,3,640,640] NCHW")
         }
     }
 
@@ -241,16 +247,29 @@ class ResistorDetector private constructor(context: Context) {
             val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
             val pixels = IntArray(inputSize * inputSize)
             scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-            // RGB -> float32 [0..1], порядок каналов R, G, B.
+
+            // NCHW: сначала весь канал R (640*640), затем весь G, затем весь B.
+            val numPixels = inputSize * inputSize
             for (i in pixels.indices) {
                 val p = pixels[i]
-                inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f) // R
-                inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)  // G
-                inputBuffer.putFloat((p and 0xFF) / 255f)          // B
+                val r = ((p shr 16) and 0xFF) / 255f
+                val g = ((p shr 8) and 0xFF) / 255f
+                val b = (p and 0xFF) / 255f
+                inputBuffer.putFloat(r)   // канал 0: все R подряд
+            }
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                val g = ((p shr 8) and 0xFF) / 255f
+                inputBuffer.putFloat(g)   // канал 1: все G подряд
+            }
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                val b = (p and 0xFF) / 255f
+                inputBuffer.putFloat(b)   // канал 2: все B подряд
             }
 
-            // Инференс через плоский FloatArray (TFLite заполняет его корректно).
-            interpreter.run(inputBuffer, outputArray)
+            // Инференс через 3D массив — форма точно совпадает с тензором TFLite [1, 16, 8400].
+            interpreter.run(inputBuffer, outputBuffer)
 
             // Парсинг всех боксов с учетом планировки тензора.
             if (outShape.size != 3 || outShape[0] != 1) {
@@ -265,6 +284,7 @@ class ResistorDetector private constructor(context: Context) {
                 return emptyList()
             }
 
+            val data = outputBuffer[0] // [numChannels][numBoxes]
             val bands = mutableListOf<Band>()
             var maxConfInFrame = 0f
             var rawDetections = 0
@@ -276,12 +296,12 @@ class ResistorDetector private constructor(context: Context) {
 
             for (boxIdx in 0 until numBoxes) {
                 // cx, cy, w, h — первые 4 канала.
-                // channels-first [1, C, N]:  output[channel * numBoxes + boxIdx]
-                // channels-last  [1, N, C]:  output[boxIdx * numChannels + channel]
-                var cx = if (isChannelsFirst) outputArray[0 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 0]
-                var cy = if (isChannelsFirst) outputArray[1 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 1]
-                var bw = if (isChannelsFirst) outputArray[2 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 2]
-                var bh = if (isChannelsFirst) outputArray[3 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 3]
+                // channels-first [1, C, N]:  data[channel][boxIdx]
+                // channels-last  [1, N, C]:  data[channel][boxIdx] (numChannels == numBoxes? нет,channels-last: data[boxIdx][channel])
+                val cx = if (isChannelsFirst) data[0][boxIdx] else data[boxIdx][0]
+                val cy = if (isChannelsFirst) data[1][boxIdx] else data[boxIdx][1]
+                val bw = if (isChannelsFirst) data[2][boxIdx] else data[boxIdx][2]
+                val bh = if (isChannelsFirst) data[3][boxIdx] else data[boxIdx][3]
 
                 // Нормализация ВСЕХ 4 значений: если хоть одно в пикселях (>2.0), делим все на 640f.
                 if (cx > 2.0f || cy > 2.0f || bw > 2.0f || bh > 2.0f) {
@@ -309,7 +329,7 @@ class ResistorDetector private constructor(context: Context) {
                 var bestClassIdx = -1
                 var bestScore = 0f
                 for (c in 4 until numChannels) {
-                    val score = if (isChannelsFirst) outputArray[c * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + c]
+                    val score = if (isChannelsFirst) data[c][boxIdx] else data[boxIdx][c]
                     if (score > bestScore) {
                         bestScore = score
                         bestClassIdx = c - 4
