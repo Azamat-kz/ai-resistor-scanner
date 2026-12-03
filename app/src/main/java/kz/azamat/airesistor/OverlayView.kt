@@ -61,11 +61,14 @@ class OverlayView @JvmOverloads constructor(
     private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(180, 0, 0, 0) // чёрная полупрозрачная
     }
-    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val hudTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 24f
+        textSize = 20f
         setShadowLayer(2f, 1f, 1f, Color.BLACK)
     }
+    // Кэш многострочной плашки: пересобираем только при изменении текста или ширины.
+    private var hudLayout: StaticLayout? = null
+    private var hudLayoutKey: String = ""
 
     fun setResults(list: List<ResistorResult>?, debug: String?, raw: List<Band>?,
                    imageWidth: Int, imageHeight: Int) {
@@ -86,21 +89,21 @@ class OverlayView @JvmOverloads constructor(
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        if (w == 0f || h == 0f) return
+        if (w == 0f || h == 0f || imageWidth == 0 || imageHeight == 0) return
 
         // === ВСЕГДА рисуем диагностическую плашку вверху экрана (многострочный вывод) ===
-        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 20f
-        }
         val fullText = "AiResistor | FPS:$fps | $debugInfo"
-        val textWidth = (w - 40f).coerceAtLeast(100f)
-        val staticLayout = StaticLayout.Builder.obtain(
-            fullText, 0, fullText.length, textPaint, textWidth.toInt()
-        ).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
+        val textWidth = (w - 40f).coerceAtLeast(100f).toInt()
+        val layoutKey = "$textWidth|$fullText"
+        if (hudLayout == null || hudLayoutKey != layoutKey) {
+            hudLayout = StaticLayout.Builder.obtain(
+                fullText, 0, fullText.length, hudTextPaint, textWidth
+            ).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
+            hudLayoutKey = layoutKey
+        }
+        val staticLayout = hudLayout ?: return
 
-        val bgPaint = Paint().apply { color = Color.argb(210, 0, 0, 0) }
-        canvas.drawRect(10f, 85f, w - 10f, 95f + staticLayout.height + 16f, bgPaint)
+        canvas.drawRect(10f, 85f, w - 10f, 95f + staticLayout.height + 16f, hudPaint)
         canvas.withTranslation(20f, 93f) {
             staticLayout.draw(this)
         }
@@ -137,7 +140,7 @@ class OverlayView @JvmOverloads constructor(
         // === Рисуем итоговые рамки резисторов ===
         for (res in results) {
             try {
-                val rect = res.rect ?: continue
+                val rect = res.rect
                 // Валидация координат — отсекаем значения вне [0..1]
                 val screenLeft = toScreenLeft(rect.left.coerceIn(0f, 1f))
                 val screenTop = toScreenTop(rect.top.coerceIn(0f, 1f))
@@ -150,7 +153,7 @@ class OverlayView @JvmOverloads constructor(
 
                 val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
                     (if (res.isTarget) " ЦЕЛЬ" else "")
-                canvas.drawText(label, screenLeft, maxOf(screenTop - 8f, 14f), textPaint)
+                canvas.drawText(label, screenLeft, maxOf(screenTop - 8f, 24f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент, не падаем целиком
             }

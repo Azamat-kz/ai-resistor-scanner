@@ -8,9 +8,11 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.os.Bundle
-import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.widget.Button
@@ -26,6 +28,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -49,16 +52,19 @@ class MainActivity : AppCompatActivity() {
     private var cameraControl: CameraControl? = null
     private var torchOn = false
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    /** Переиспользуемый Bitmap, чтобы не аллоцировать новый на каждый кадр (защита от OOM). */
+    /** Переиспользуемые Bitmap, чтобы не аллоцировать память на каждый кадр (защита от OOM). */
     private var reuseBitmap: Bitmap? = null
+    private var reuseRotatedBitmap: Bitmap? = null
+    /** Переиспользуемый буфер пикселей для пакетного getPixels/setPixels. */
+    private var pixelBuffer = IntArray(0)
 
     private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
     private val REQUEST_CODE = 1
     private val PREFS_NAME = "AiResistorPrefs"
     private val PREFS_CRASH_KEY = "last_crash"
 
-    // FPS подсчёт (сглаженный, через elapsedRealtime).
-    private var lastFrameTimeMs = 0L
+    // FPS подсчёт (сглаженный, через System.nanoTime()).
+    private var lastFrameTimeNs = 0L
     private var smoothFps = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,6 +144,8 @@ class MainActivity : AppCompatActivity() {
         executor.shutdown()
         reuseBitmap?.let { it.recycle() }
         reuseBitmap = null
+        reuseRotatedBitmap?.let { it.recycle() }
+        reuseRotatedBitmap = null
     }
 
     private fun allPermissionsGranted(): Boolean =
@@ -173,43 +181,45 @@ class MainActivity : AppCompatActivity() {
                 .build()
 
             imageAnalysis.setAnalyzer(executor) { proxy ->
-                var bitmap: Bitmap? = null
                 try {
-                    // FPS подсчёт (сглаженный, через elapsedRealtime).
-                    val nowMs = SystemClock.elapsedRealtime()
-                    if (lastFrameTimeMs == 0L) {
-                        lastFrameTimeMs = nowMs
-                    } else {
-                        val dt = (nowMs - lastFrameTimeMs).coerceAtLeast(1L)
-                        val instantFps = 1000f / dt
-                        smoothFps = if (smoothFps == 0f) instantFps else (smoothFps * 0.8f + instantFps * 0.2f)
+                    // Сглаженный FPS обновляется на каждом кадре по System.nanoTime().
+                    val nowNs = System.nanoTime()
+                    if (lastFrameTimeNs != 0L) {
+                        val dtNs = nowNs - lastFrameTimeNs
+                        if (dtNs > 0L) {
+                            val instantFps = 1_000_000_000f / dtNs
+                            smoothFps = if (smoothFps == 0f) {
+                                instantFps
+                            } else {
+                                smoothFps * 0.9f + instantFps * 0.1f
+                            }
+                        }
                     }
-                    lastFrameTimeMs = nowMs
+                    lastFrameTimeNs = nowNs
 
-                    bitmap = proxyToBitmap(proxy, reuseBitmap)
-                    if (bitmap != null) {
-                        reuseBitmap = bitmap
-                    }
-                    if (bitmap == null) return@setAnalyzer
+                    val bitmap = proxyToBitmap(proxy, reuseBitmap) ?: return@setAnalyzer
+                    reuseBitmap = bitmap
 
-                    // Поворот кадра под угол сенсора камеры (портретная ориентация обычно даёт 90°).
+                    // Поворот ДО ресайза в 640x640: вход модели совпадает с портретной ориентацией экрана.
                     val rotationDegrees = proxy.imageInfo.rotationDegrees
-                    val rotatedBitmap = if (rotationDegrees != 0) {
+                    val frameBitmap = if (rotationDegrees != 0) {
                         rotateBitmap(bitmap, rotationDegrees.toFloat())
                     } else {
                         bitmap
                     }
-                    if (rotatedBitmap != bitmap) {
-                        bitmap.recycle()
-                    }
 
                     val detector = ResistorDetector.get(this@MainActivity)
-                    val results = detector.detect(rotatedBitmap)
+                    val results = detector.detect(frameBitmap)
                     val debugInfo = detector.lastDebugInfo
-                    val imgW = rotatedBitmap.width
-                    val imgH = rotatedBitmap.height
-                    overlayView.post { overlayView.setResults(results, debugInfo, detector.lastRawBands, imgW, imgH) }
-                    overlayView.post { overlayView.setFps("${"%.1f".format(smoothFps)}") }
+                    val imgW = frameBitmap.width
+                    val imgH = frameBitmap.height
+                    val fpsText = "%.1f".format(Locale.US, smoothFps)
+
+                    // Один post на кадр: FPS, результаты, отладочная строка и размеры кадра.
+                    overlayView.post {
+                        overlayView.setFps(fpsText)
+                        overlayView.setResults(results, debugInfo, detector.lastRawBands, imgW, imgH)
+                    }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)
                 } finally {
@@ -236,14 +246,37 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    /**
+     * Поворачивает кадр в отдельный переиспользуемый Bitmap.
+     * Исходный [bitmap] не освобождается — он продолжает переиспользоваться в [proxyToBitmap].
+     */
     private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
         val matrix = Matrix().apply { postRotate(degrees) }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val bounds = RectF(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
+        matrix.mapRect(bounds)
+        matrix.postTranslate(-bounds.left, -bounds.top)
+
+        val targetW = bounds.width().toInt().coerceAtLeast(1)
+        val targetH = bounds.height().toInt().coerceAtLeast(1)
+
+        var rotated = reuseRotatedBitmap
+        if (rotated == null || rotated.isRecycled ||
+            rotated.width != targetW || rotated.height != targetH
+        ) {
+            rotated?.recycle()
+            rotated = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            reuseRotatedBitmap = rotated
+        } else {
+            rotated.eraseColor(Color.TRANSPARENT)
+        }
+
+        Canvas(rotated).drawBitmap(bitmap, matrix, null)
+        return rotated
     }
 
     /**
      * Превращает кадр ImageProxy (RGBA_8888) в Bitmap.
-     * Переиспользует previousBitmap, если размер совпадает — защита от OutOfMemoryError.
+     * Переиспользует previousBitmap и буфер пикселей, если размеры совпадают.
      */
     private fun proxyToBitmap(proxy: ImageProxy, previousBitmap: Bitmap?): Bitmap? {
         val image = proxy.image ?: return null
@@ -252,16 +285,22 @@ class MainActivity : AppCompatActivity() {
         val buffer = plane.buffer
         val width = image.width
         val height = image.height
-        val pixelStride = plane.pixelStride ?: 1
-        val rowStride = plane.rowStride ?: width
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
 
         var bitmap = previousBitmap
-        if (bitmap == null || bitmap.width != width || bitmap.height != height) {
+        if (bitmap == null || bitmap.isRecycled ||
+            bitmap.width != width || bitmap.height != height
+        ) {
             bitmap?.recycle()
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         }
 
-        val pixels = IntArray(width * height)
+        val count = width * height
+        if (pixelBuffer.size != count) {
+            pixelBuffer = IntArray(count)
+        }
+        val pixels = pixelBuffer
         var idx = 0
         for (y in 0 until height) {
             val rowStart = y * rowStride
@@ -275,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                 idx++
             }
         }
-        bitmap?.setPixels(pixels, 0, width, 0, 0, width, height)
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
         return bitmap
     }
 }
