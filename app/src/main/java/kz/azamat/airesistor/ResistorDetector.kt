@@ -165,8 +165,8 @@ class ResistorDetector private constructor(context: Context) {
         if (remaining.isEmpty()) return emptyList()
 
         // Средняя высота полосы для определения порога группировки.
-        val avgHeight = remaining.averageOrNull { it.rect.height() } ?: 0.02f
-        val thr = avgHeight * clusterDistanceFactor
+        val avgHeight = remaining.map { it.rect.height().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
+        val thr = if (avgHeight == 0f) 0.02f else avgHeight * clusterDistanceFactor
 
         while (remaining.isNotEmpty()) {
             val seed = remaining.removeAt(0)
@@ -306,7 +306,9 @@ class ResistorDetector private constructor(context: Context) {
     /** Сборка номинала из отсортированных полосок одного резистора. */
     private fun buildResistor(bands: List<Band>): ResistorResult? {
         // Определяем длинную ось и сортируем полоски вдоль неё.
-        val ordered = if (bands.map { it.rect.width() }.averageOrNull() ?: 0f > bands.map { it.rect.height() }.averageOrNull() ?: 0f) {
+        val widthAvg = bands.map { it.rect.width().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
+        val heightAvg = bands.map { it.rect.height().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
+        val ordered = if (widthAvg > heightAvg) {
             bands.sortedBy { it.rect.centerX() }
         } else {
             bands.sortedBy { it.rect.centerY() }
