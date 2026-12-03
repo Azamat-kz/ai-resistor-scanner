@@ -3,6 +3,7 @@ package kz.azamat.airesistor
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.RectF
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
@@ -185,35 +186,49 @@ class ResistorDetector private constructor(context: Context) {
      * @return результаты в нормализованных координатах [0..1], готовые для OverlayView.
      */
     fun detect(bitmap: Bitmap): List<ResistorResult> {
-        inputBuffer.rewind()
+        return try {
+            inputBuffer.clear()
 
-        val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
-        val pixels = IntArray(inputSize * inputSize)
-        scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-        // RGB -> float32 [0..1], порядок каналов R, G, B.
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f) // R
-            inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)  // G
-            inputBuffer.putFloat((p and 0xFF) / 255f)          // B
+            val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
+            val pixels = IntArray(inputSize * inputSize)
+            scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+            // RGB -> float32 [0..1], порядок каналов R, G, B.
+            for (i in pixels.indices) {
+                val p = pixels[i]
+                inputBuffer.putFloat(((p shr 16) and 0xFF) / 255f) // R
+                inputBuffer.putFloat(((p shr 8) and 0xFF) / 255f)  // G
+                inputBuffer.putFloat((p and 0xFF) / 255f)          // B
+            }
+
+            val outTensor = interpreter.getOutputTensor(0)
+            val shape = outTensor.shape().map { it.toInt() }.toIntArray()
+            // Защита от неверного размера выхода модели.
+            if (shape.size < 2 || shape[1] == 0 || shape.size > 3) {
+                Log.w("AiResistor", "Unexpected output tensor shape: ${shape.contentToString()}")
+                return emptyList()
+            }
+            val total = shape.fold(1L) { acc, v -> acc * v }
+            if (total > Int.MAX_VALUE.toLong()) {
+                Log.w("AiResistor", "Output tensor too large: $total")
+                return emptyList()
+            }
+            val output = FloatArray(total.toInt())
+            interpreter.run(inputBuffer, arrayOf(output))
+
+            val bands = parseOutput(output, shape)
+            val kept = nms(bands)
+
+            val results = mutableListOf<ResistorResult>()
+            for (cluster in cluster(kept)) {
+                if (cluster.size != 4 && cluster.size != 5) continue
+                val result = buildResistor(cluster)
+                if (result != null) results.add(result)
+            }
+            results
+        } catch (e: Exception) {
+            Log.e("AiResistor", "Detector inference error", e)
+            emptyList()
         }
-
-        val outTensor = interpreter.getOutputTensor(0)
-        val shape = outTensor.shape().map { it.toInt() }.toIntArray()
-        val total = shape.fold(1L) { acc, v -> acc * v }
-        val output = FloatArray(total.toInt())
-        interpreter.run(inputBuffer, arrayOf(output))
-
-        val bands = parseOutput(output, shape)
-        val kept = nms(bands)
-
-        val results = mutableListOf<ResistorResult>()
-        for (cluster in cluster(kept)) {
-            if (cluster.size != 4 && cluster.size != 5) continue
-            val result = buildResistor(cluster)
-            if (result != null) results.add(result)
-        }
-        return results
     }
 
     private fun parseOutput(output: FloatArray, shape: IntArray): List<Band> {
@@ -223,6 +238,11 @@ class ResistorDetector private constructor(context: Context) {
             // [1, 16, N]: атрибуты по оси 1, детекции по оси 2.
             shape.size == 3 && shape[1] == numAttrs && shape[2] > numAttrs -> {
                 val count = shape[2].toInt()
+                val maxIdx = 3 * count + count - 1
+                if (maxIdx >= output.size) {
+                    Log.w("AiResistor", "Output array too small for [1,16,N] schema")
+                    return emptyList()
+                }
                 for (i in 0 until count) {
                     val cx = output[0 * count + i]
                     val cy = output[1 * count + i]
@@ -242,6 +262,11 @@ class ResistorDetector private constructor(context: Context) {
             // [1, N, 16]: детекции по оси 1, атрибуты по оси 2.
             shape.size == 3 && shape[2] == numAttrs -> {
                 val count = shape[1].toInt()
+                val maxIdx = count * numAttrs - 1
+                if (maxIdx >= output.size) {
+                    Log.w("AiResistor", "Output array too small for [1,N,16] schema")
+                    return emptyList()
+                }
                 for (i in 0 until count) {
                     val base = i * numAttrs
                     val cx = output[base + 0]

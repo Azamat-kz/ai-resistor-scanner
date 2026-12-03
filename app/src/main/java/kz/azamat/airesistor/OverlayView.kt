@@ -10,7 +10,7 @@ import android.view.View
 /**
  * Наложение поверх камеры: рамки вокруг найденных резисторов и подписи nominal + цвета полосок.
  *
- * Ярко-зелёная рамка — номинал в целевом диапазоне 30..50 Ом,
+ * Ярко-зелёная рамка — номинал в целевом диапазоне 32..48 Ом,
  * голубая — все остальные.
  */
 class OverlayView @JvmOverloads constructor(
@@ -22,7 +22,7 @@ class OverlayView @JvmOverloads constructor(
     private var results: List<ResistorResult> = emptyList()
 
     private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.GREEN // ярко-зелёный для 30..50 Ом
+        color = Color.GREEN // ярко-зелёный для целевого диапазона
         style = Paint.Style.STROKE
         strokeWidth = 6f
     }
@@ -37,8 +37,8 @@ class OverlayView @JvmOverloads constructor(
         setShadowLayer(4f, 2f, 2f, Color.BLACK) // читаемость поверх любого фона
     }
 
-    fun setResults(list: List<ResistorResult>) {
-        results = list
+    fun setResults(list: List<ResistorResult>?) {
+        results = list ?: emptyList()
         invalidate()
     }
 
@@ -49,16 +49,24 @@ class OverlayView @JvmOverloads constructor(
         if (w == 0f || h == 0f) return
 
         for (res in results) {
-            val paint = if (res.isTarget) targetPaint else otherPaint
-            val left = res.rect.left * w
-            val top = res.rect.top * h
-            val right = res.rect.right * w
-            val bottom = res.rect.bottom * h
-            canvas.drawRect(left, top, right, bottom, paint)
+            try {
+                val rect = res.rect ?: continue
+                // Валидация координат — отсекаем значения вне [0..1]
+                val left = (rect.left.coerceIn(0f, 1f)) * w
+                val top = (rect.top.coerceIn(0f, 1f)) * h
+                val right = (rect.right.coerceIn(0f, 1f)) * w
+                val bottom = (rect.bottom.coerceIn(0f, 1f)) * h
+                if (right <= left || bottom <= top) continue
 
-            val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
-                (if (res.isTarget) " ЦЕЛЬ" else "")
-            canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
+                val paint = if (res.isTarget) targetPaint else otherPaint
+                canvas.drawRect(left, top, right, bottom, paint)
+
+                val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
+                    (if (res.isTarget) " ЦЕЛЬ" else "")
+                canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
+            } catch (e: Exception) {
+                // Пропускаем битый элемент, не падаем целиком
+            }
         }
     }
 }

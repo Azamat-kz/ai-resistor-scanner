@@ -1,10 +1,15 @@
 package kz.azamat.airesistor
 
 import android.Manifest
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-
 import android.os.Bundle
+import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.SeekBar
@@ -29,6 +34,8 @@ import java.util.concurrent.Executors
  * - SeekBar -> плавный CameraControl.setLinearZoom.
  * - Кнопка фонаря -> CameraControl.enableTorch.
  * - Кадры передаются в ResistorDetector, результаты рисуются OverlayView.
+ * - Thread.setDefaultUncaughtExceptionHandler сохраняет стектрейс в SharedPreferences
+ *   и показывает его в AlertDialog при следующем запуске.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -40,12 +47,37 @@ class MainActivity : AppCompatActivity() {
     private var cameraControl: CameraControl? = null
     private var torchOn = false
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+    /** Переиспользуемый Bitmap, чтобы не аллоцировать новый на каждый кадр (защита от OOM). */
+    private var reuseBitmap: Bitmap? = null
 
     private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
     private val REQUEST_CODE = 1
+    private val PREFS_NAME = "AiResistorPrefs"
+    private val PREFS_CRASH_KEY = "last_crash"
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Глобальный перехватчик необработанных исключений — сохраняем стектрейс до super.onCreate.
+        Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
+            val stackTrace = Log.getStackTraceString(throwable)
+            val prefs: SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(PREFS_CRASH_KEY, stackTrace).apply()
+            try {
+                runOnUiThread { showCrashDialog(stackTrace) }
+            } catch (_: Exception) {
+                // UI может быть уже разрушен — игнорируем
+            }
+        }
+
         super.onCreate(savedInstanceState)
+
+        // Показываем диалог с предыдущим крашем, если такой был сохранён.
+        val prefs: SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastCrash = prefs.getString(PREFS_CRASH_KEY, null)
+        if (lastCrash != null && lastCrash.isNotEmpty()) {
+            prefs.edit().remove(PREFS_CRASH_KEY).apply()
+            showCrashDialog(lastCrash)
+        }
+
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.previewView)
@@ -80,9 +112,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showCrashDialog(crashText: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Предыдущий сбой приложения")
+            .setMessage(crashText.take(2000))
+            .setPositiveButton("Скопировать") { _, _ ->
+                try {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("crash_log", crashText))
+                } catch (_: Exception) {}
+            }
+            .setNegativeButton("Закрыть") { _, _ -> }
+            .setCancelable(false)
+            .show()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         executor.shutdown()
+        reuseBitmap?.let { it.recycle() }
+        reuseBitmap = null
     }
 
     private fun allPermissionsGranted(): Boolean =
@@ -118,14 +167,21 @@ class MainActivity : AppCompatActivity() {
                 .build()
 
             imageAnalysis.setAnalyzer(executor) { proxy ->
-                val bitmap = proxyToBitmap(proxy) ?: run {
+                var bitmap: Bitmap? = null
+                try {
+                    bitmap = proxyToBitmap(proxy, reuseBitmap)
+                    if (bitmap != null) {
+                        reuseBitmap = bitmap
+                    }
+                    if (bitmap == null) return@setAnalyzer
+                    val results = ResistorDetector.get(this@MainActivity).detect(bitmap)
+                    overlayView.post { overlayView.setResults(results) }
+                } catch (e: Exception) {
+                    Log.e("AiResistor", "Frame processing error", e)
+                } finally {
+                    // Всегда освобождаем кадр, иначе CameraX заблокирует конвейер.
                     proxy.close()
-                    return@setAnalyzer
                 }
-                // Инференс на фоне; результат公開 в UI-потоке.
-                val results = ResistorDetector.get(this@MainActivity).detect(bitmap)
-                overlayView.post { overlayView.setResults(results) }
-                proxy.close()
             }
 
             val camera: Camera = provider.bindToLifecycle(
@@ -148,8 +204,9 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Превращает кадр ImageProxy (RGBA_8888) в Bitmap.
+     * Переиспользует previousBitmap, если размер совпадает — защита от OutOfMemoryError.
      */
-    private fun proxyToBitmap(proxy: ImageProxy): Bitmap? {
+    private fun proxyToBitmap(proxy: ImageProxy, previousBitmap: Bitmap?): Bitmap? {
         val image = proxy.image ?: return null
 
         val plane = image.planes[0]
@@ -159,7 +216,12 @@ class MainActivity : AppCompatActivity() {
         val pixelStride = plane.pixelStride ?: 1
         val rowStride = plane.rowStride ?: width
 
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        var bitmap = previousBitmap
+        if (bitmap == null || bitmap.width != width || bitmap.height != height) {
+            bitmap?.recycle()
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        }
+
         val pixels = IntArray(width * height)
         var idx = 0
         for (y in 0 until height) {
@@ -174,7 +236,7 @@ class MainActivity : AppCompatActivity() {
                 idx++
             }
         }
-        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        bitmap?.setPixels(pixels, 0, width, 0, 0, width, height)
         return bitmap
     }
 }
