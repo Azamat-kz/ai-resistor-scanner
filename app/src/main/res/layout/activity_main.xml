@@ -53,7 +53,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="Фонарь: ВЫКЛ" />
+                android:text="@string/torch_off" />
 
             <Button
                 android:id="@+id/btnCapture"
@@ -65,17 +65,33 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Кнопка возврата к сканированию на замороженном кадре -->
-    <Button
-        android:id="@+id/btnNextResistor"
+    <!-- Действия на замороженном кадре -->
+    <LinearLayout
+        android:id="@+id/frozenActions"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
         android:layout_marginStart="24dp"
         android:layout_marginEnd="24dp"
         android:layout_marginBottom="32dp"
-        android:text="@string/next_resistor"
-        android:textSize="18sp"
-        android:visibility="gone" />
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnEdit"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="0.38"
+            android:text="@string/edit_bands" />
+
+        <Button
+            android:id="@+id/btnNextResistor"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="0.62"
+            android:text="@string/next_resistor"
+            android:textSize="16sp" />
+    </LinearLayout>
 
 </FrameLayout>

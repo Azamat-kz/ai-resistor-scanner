@@ -1,9 +1,10 @@
 <resources>
     <string name="app_name">AiResistor</string>
-    <string name="torch_on">Фонарь: ВКЛ</string>
-    <string name="torch_off">Фонарь: ВЫКЛ</string>
-    <string name="torch_unavailable">Фонарь: НЕТ</string>
+    <string name="torch_on">ФОНАРЬ: ВКЛ</string>
+    <string name="torch_off">ФОНАРЬ: ВЫКЛ</string>
+    <string name="torch_unavailable">ФОНАРЬ: НЕТ</string>
     <string name="capture">СНЯТЬ</string>
     <string name="next_resistor">СЛЕДУЮЩИЙ ЗАМЕР</string>
+    <string name="edit_bands">ПРАВИТЬ</string>
     <string name="frozen_hint">Нажмите на экран или кнопку для следующего замера</string>
 </resources>

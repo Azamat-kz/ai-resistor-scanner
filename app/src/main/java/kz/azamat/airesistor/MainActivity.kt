@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -15,12 +16,16 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.SeekBar
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
@@ -36,6 +41,8 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -58,8 +65,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var zoomSeekBar: SeekBar
     private lateinit var torchButton: Button
     private lateinit var btnCapture: Button
+    private lateinit var btnEdit: Button
     private lateinit var btnNextResistor: Button
     private lateinit var bottomControls: View
+    private lateinit var frozenActions: View
 
     private var cameraControl: CameraControl? = null
     private var torchOn = false
@@ -73,6 +82,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Замороженный кадр хранится только в оперативной памяти. */
     private var frozenBitmap: Bitmap? = null
+    private var currentMeasurements: List<ResistorResult> = emptyList()
     @Volatile private var isFrozen = false
     @Volatile private var pendingManualCapture = false
     @Volatile private var resumeGraceUntilNs = 0L
@@ -122,12 +132,15 @@ class MainActivity : AppCompatActivity() {
         zoomSeekBar = findViewById(R.id.zoomSeekBar)
         torchButton = findViewById(R.id.torchButton)
         btnCapture = findViewById(R.id.btnCapture)
+        btnEdit = findViewById(R.id.btnEdit)
         btnNextResistor = findViewById(R.id.btnNextResistor)
         bottomControls = findViewById(R.id.bottomControls)
+        frozenActions = findViewById(R.id.frozenActions)
 
         frozenImageView.setOnClickListener { if (isFrozen) resumeScanning() }
         overlayView.setOnClickListener { if (isFrozen) resumeScanning() }
         btnNextResistor.setOnClickListener { resumeScanning() }
+        btnEdit.setOnClickListener { editBands() }
         btnCapture.setOnClickListener { pendingManualCapture = true }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -204,8 +217,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         isFrozen = true
+        cameraControl?.enableTorch(false)
+        torchOn = false
         frozenImageView.setImageDrawable(null)
         releaseFrozenBitmap()
+        currentMeasurements = emptyList()
         super.onDestroy()
         executor.shutdown()
         reuseBitmap?.let { it.recycle() }
@@ -225,7 +241,9 @@ class MainActivity : AppCompatActivity() {
         frozenImageView.setImageDrawable(null)
         frozenImageView.visibility = View.GONE
         releaseFrozenBitmap()
-        btnNextResistor.visibility = View.GONE
+        frozenActions.visibility = View.GONE
+        btnEdit.isEnabled = false
+        currentMeasurements = emptyList()
         bottomControls.visibility = View.VISIBLE
         overlayView.clear()
         lastStableRects = emptyList()
@@ -396,7 +414,8 @@ class MainActivity : AppCompatActivity() {
             frozenImageView.setImageBitmap(displayBitmap)
             frozenImageView.visibility = View.VISIBLE
             bottomControls.visibility = View.GONE
-            btnNextResistor.visibility = View.VISIBLE
+            frozenActions.visibility = View.VISIBLE
+            btnEdit.isEnabled = false
             overlayView.setFrozenProcessing(rects, displayBitmap.width, displayBitmap.height)
         }
 
@@ -405,6 +424,8 @@ class MainActivity : AppCompatActivity() {
 
         runOnUiThread {
             if (!isFrozen) return@runOnUiThread
+            currentMeasurements = measurements
+            btnEdit.isEnabled = measurements.isNotEmpty()
             overlayView.setFrozenMeasurements(
                 measurements, displayBitmap.width, displayBitmap.height
             )
@@ -421,12 +442,52 @@ class MainActivity : AppCompatActivity() {
         return result
     }
 
+    private data class LetterboxCrop(
+        val bitmap: Bitmap,
+        val expanded: RectF,
+        val rotated: Boolean,
+        val padX: Int,
+        val padY: Int,
+        val newW: Int,
+        val newH: Int
+    )
+
     private fun measureOne(
         frame: Bitmap,
         located: RectF,
         index: Int,
         detector: ResistorDetector
     ): ResistorResult {
+        val crop = createLetterboxCrop(frame, located)
+            ?: return ResistorResult(index, located, emptyList(), "полос 0 — переснять", "")
+
+        try {
+            val detected = detector.detect(crop.bitmap)
+            val best = detected.maxByOrNull { it.rect.width() * it.rect.height() }
+            val rawBands = detector.lastRawBands
+            // Сортируем в координатах кропа строго слева направо.
+            val sourceBands = (best?.bands ?: rawBands).sortedBy { it.rect.centerX() }
+            val decoded = ResistorNominalDecoder.decode(sourceBands)
+            val bandCount = sourceBands.size
+            val nominalText = decoded?.nominalText ?: "полос $bandCount — переснять"
+            val colorsText = decoded?.colorsText ?: ""
+
+            val mappedBands = sourceBands.map { band ->
+                val mapped = mapLetterboxRectToFrame(band.rect, crop)
+                band.copy(rect = mapped, cx = mapped.centerX(), cy = mapped.centerY())
+            }
+
+            return ResistorResult(index, located, mappedBands, nominalText, colorsText)
+        } catch (e: Exception) {
+            Log.e("AiResistor", "Crop recognition failed for #$index", e)
+            return ResistorResult(index, located, emptyList(), "полос 0 — переснять", "")
+        } finally {
+            if (!crop.bitmap.isRecycled) crop.bitmap.recycle()
+        }
+    }
+
+    /** Создаёт 640×640 letterbox-кроп и запоминает преобразование координат. */
+    private fun createLetterboxCrop(frame: Bitmap, located: RectF): LetterboxCrop? {
         val expanded = expandedRect(located)
         val left = (expanded.left * frame.width).toInt().coerceIn(0, frame.width - 1)
         val top = (expanded.top * frame.height).toInt().coerceIn(0, frame.height - 1)
@@ -434,23 +495,16 @@ class MainActivity : AppCompatActivity() {
         val bottom = (expanded.bottom * frame.height).roundToInt().coerceIn(top + 1, frame.height)
         val cropW = right - left
         val cropH = bottom - top
-        if (cropW < 8 || cropH < 8) {
-            return ResistorResult(
-                index, located, emptyList(), "полос 0 — переснять", ""
-            )
-        }
+        if (cropW < 8 || cropH < 8) return null
 
-        var working: Bitmap? = null
-        var letterbox: Bitmap? = null
+        var current: Bitmap? = null
         try {
-            var current = Bitmap.createBitmap(frame, left, top, cropW, cropH)
-            working = current
+            current = Bitmap.createBitmap(frame, left, top, cropW, cropH)
             var rotated = false
             if (current.height > current.width * 1.2f) {
                 val rotatedBitmap = rotateCrop90(current)
                 current.recycle()
                 current = rotatedBitmap
-                working = current
                 rotated = true
             }
 
@@ -463,7 +517,6 @@ class MainActivity : AppCompatActivity() {
             val padY = (640 - newH) / 2
 
             val box = Bitmap.createBitmap(640, 640, Bitmap.Config.ARGB_8888)
-            letterbox = box
             box.eraseColor(Color.rgb(245, 245, 245))
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             Canvas(box).drawBitmap(
@@ -475,66 +528,54 @@ class MainActivity : AppCompatActivity() {
                 paint
             )
 
-            val detected = detector.detect(box)
-            val best = detected.maxByOrNull { it.rect.width() * it.rect.height() }
-            val rawBands = detector.lastRawBands
-            val bands = best?.bands ?: rawBands
-            val bandCount = best?.bands?.size
-                ?: (detector.lastClusterSizes.maxOrNull() ?: rawBands.size)
-
-            fun mapPoint(nx: Float, ny: Float): PointF {
-                val contentX = ((nx * 640f - padX) / newW).coerceIn(0f, 1f)
-                val contentY = ((ny * 640f - padY) / newH).coerceIn(0f, 1f)
-                // Обратный поворот на 90° по часовой стрелке.
-                val ox = if (rotated) contentY else contentX
-                val oy = if (rotated) 1f - contentX else contentY
-                return PointF(
-                    expanded.left + ox * expanded.width(),
-                    expanded.top + oy * expanded.height()
-                )
-            }
-
-            fun mapRect(r: RectF): RectF {
-                val p1 = mapPoint(r.left, r.top)
-                val p2 = mapPoint(r.right, r.bottom)
-                return RectF(
-                    min(p1.x, p2.x), min(p1.y, p2.y),
-                    max(p1.x, p2.x), max(p1.y, p2.y)
-                )
-            }
-
-            val mappedBands = bands.map { band ->
-                val mapped = mapRect(band.rect)
-                band.copy(rect = mapped, cx = mapped.centerX(), cy = mapped.centerY())
-            }
-            val nominalText = if (best != null) {
-                best.nominalText + toleranceSuffix(best)
-            } else {
-                "полос $bandCount — переснять"
-            }
-            val colorsText = best?.colorNames?.joinToString("-") ?: ""
-
-            return ResistorResult(index, located, mappedBands, nominalText, colorsText)
+            return LetterboxCrop(box, expanded, rotated, padX, padY, newW, newH)
         } catch (e: Exception) {
-            Log.e("AiResistor", "Crop recognition failed for #$index", e)
-            return ResistorResult(
-                index, located, emptyList(), "полос 0 — переснять", ""
-            )
+            Log.e("AiResistor", "Letterbox crop failed", e)
+            return null
         } finally {
-            letterbox?.let { if (!it.isRecycled) it.recycle() }
-            working?.let { if (it !== frame && !it.isRecycled) it.recycle() }
+            current?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 
-    private fun toleranceSuffix(result: DecodedResistor): String {
-        if (result.tolerancePercent < 0.0) return ""
-        val value = result.tolerancePercent
-        val text = when {
-            value % 1.0 == 0.0 -> String.format(Locale.US, "%.0f", value)
-            (value * 10.0) % 1.0 == 0.0 -> String.format(Locale.US, "%.1f", value)
-            else -> String.format(Locale.US, "%.2f", value)
+    private fun mapLetterboxPointToFrame(nx: Float, ny: Float, crop: LetterboxCrop): PointF {
+        val contentX = ((nx * 640f - crop.padX) / crop.newW).coerceIn(0f, 1f)
+        val contentY = ((ny * 640f - crop.padY) / crop.newH).coerceIn(0f, 1f)
+        // Обратный поворот на 90° по часовой стрелке.
+        val ox = if (crop.rotated) contentY else contentX
+        val oy = if (crop.rotated) 1f - contentX else contentY
+        return PointF(
+            crop.expanded.left + ox * crop.expanded.width(),
+            crop.expanded.top + oy * crop.expanded.height()
+        )
+    }
+
+    private fun mapLetterboxRectToFrame(rect: RectF, crop: LetterboxCrop): RectF {
+        val p1 = mapLetterboxPointToFrame(rect.left, rect.top, crop)
+        val p2 = mapLetterboxPointToFrame(rect.right, rect.bottom, crop)
+        return RectF(
+            min(p1.x, p2.x), min(p1.y, p2.y),
+            max(p1.x, p2.x), max(p1.y, p2.y)
+        )
+    }
+
+    /** Обратное преобразование рамки полосы в координаты 640×640 для YOLO-разметки. */
+    private fun mapFrameRectToLetterbox(rect: RectF, crop: LetterboxCrop): RectF {
+        fun mapPoint(fx: Float, fy: Float): PointF {
+            val ox = ((fx - crop.expanded.left) / crop.expanded.width()).coerceIn(0f, 1f)
+            val oy = ((fy - crop.expanded.top) / crop.expanded.height()).coerceIn(0f, 1f)
+            val rx = if (crop.rotated) 1f - oy else ox
+            val ry = if (crop.rotated) ox else oy
+            return PointF(
+                (rx * crop.newW + crop.padX) / 640f,
+                (ry * crop.newH + crop.padY) / 640f
+            )
         }
-        return " ±$text%"
+        val p1 = mapPoint(rect.left, rect.top)
+        val p2 = mapPoint(rect.right, rect.bottom)
+        return RectF(
+            min(p1.x, p2.x), min(p1.y, p2.y),
+            max(p1.x, p2.x), max(p1.y, p2.y)
+        )
     }
 
     private fun expandedRect(rect: RectF): RectF {
@@ -591,6 +632,178 @@ class MainActivity : AppCompatActivity() {
             used[bestIndex] = true
         }
         return true
+    }
+
+    // === Ручная правка цветов полос и сохранение в YOLO-датасет ===
+
+    private fun editBands() {
+        if (!isFrozen || currentMeasurements.isEmpty()) return
+        if (currentMeasurements.size == 1) {
+            showBandEditor(currentMeasurements.first())
+        } else {
+            val labels = currentMeasurements
+                .map { "#${it.index}: ${it.nominalText}" }
+                .toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Выберите резистор")
+                .setItems(labels) { _, which ->
+                    showBandEditor(currentMeasurements[which])
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
+    }
+
+    private fun showBandEditor(res: ResistorResult) {
+        val current = currentMeasurements.firstOrNull { it.index == res.index } ?: res
+        if (current.bands.isEmpty()) {
+            Toast.makeText(
+                this, "У резистора #${current.index} нет полос для правки", Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val labels = current.bands.mapIndexed { i, band ->
+            "Полоса ${i + 1}: ${band.className}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Правка полос #${current.index}")
+            .setMessage(current.nominalText)
+            .setItems(labels) { _, which ->
+                showColorPicker(current.index, which)
+            }
+            .setPositiveButton("Сохранить в датасет") { _, _ ->
+                saveDataset(current)
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun showColorPicker(index: Int, bandIndex: Int) {
+        val current = currentMeasurements.firstOrNull { it.index == index } ?: return
+        if (bandIndex !in current.bands.indices) return
+        val colors = BandColors.editorNames.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Полоса ${bandIndex + 1}: ${current.bands[bandIndex].className}")
+            .setItems(colors) { _, which ->
+                applyBandColor(index, bandIndex, colors[which])
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun applyBandColor(index: Int, bandIndex: Int, colorName: String) {
+        val current = currentMeasurements.firstOrNull { it.index == index } ?: return
+        if (bandIndex !in current.bands.indices) return
+        val classIndex = BandColors.classIndex(colorName)
+        if (classIndex < 0) return
+
+        val editedBands = current.bands.toMutableList()
+        editedBands[bandIndex] = editedBands[bandIndex].copy(
+            classIndex = classIndex,
+            className = colorName
+        )
+
+        val decoded = ResistorNominalDecoder.decode(editedBands)
+        val nominalText = decoded?.nominalText ?: "полос ${editedBands.size} — переснять"
+        val colorsText = decoded?.colorsText ?: ""
+        val updated = current.copy(
+            bands = editedBands,
+            nominalText = nominalText,
+            colorsText = colorsText
+        )
+        currentMeasurements = currentMeasurements.map {
+            if (it.index == index) updated else it
+        }
+
+        val width = frozenBitmap?.width
+        val height = frozenBitmap?.height
+        if (width != null && height != null) {
+            overlayView.setFrozenMeasurements(currentMeasurements, width, height)
+        }
+        showBandEditor(updated)
+    }
+
+    private fun saveDataset(res: ResistorResult) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Toast.makeText(this, "Сохранение доступно на Android 10+", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val frame = frozenBitmap?.let {
+            if (!it.isRecycled) it.copy(Bitmap.Config.ARGB_8888, false) else null
+        } ?: run {
+            Toast.makeText(this, "Нет замороженного кадра", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+
+        Thread {
+            var savedCrop: LetterboxCrop? = null
+            try {
+                val crop = createLetterboxCrop(frame, res.box)
+                    ?: throw IllegalStateException("Не удалось создать кроп")
+                savedCrop = crop
+
+                val relativePath = Environment.DIRECTORY_DOWNLOADS + "/AiResistor_Dataset"
+                val imageName = "resistor_$timestamp.jpg"
+                val txtName = "resistor_$timestamp.txt"
+
+                val imageValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, imageName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                }
+                val imageUri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, imageValues
+                ) ?: throw IllegalStateException("MediaStore image insert failed")
+                contentResolver.openOutputStream(imageUri)?.use { out ->
+                    if (!crop.bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+                        throw IllegalStateException("JPEG compress failed")
+                    }
+                } ?: throw IllegalStateException("openOutputStream image failed")
+
+                val labels = StringBuilder()
+                res.bands.forEach { band ->
+                    val r = mapFrameRectToLetterbox(band.rect, crop)
+                    val cx = (r.left + r.right) / 2f
+                    val cy = (r.top + r.bottom) / 2f
+                    labels.append(
+                        String.format(
+                            Locale.US,
+                            "%d %.6f %.6f %.6f %.6f\n",
+                            band.classIndex, cx, cy, r.width(), r.height()
+                        )
+                    )
+                }
+
+                val txtValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, txtName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                }
+                val txtUri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, txtValues
+                ) ?: throw IllegalStateException("MediaStore txt insert failed")
+                contentResolver.openOutputStream(txtUri)?.bufferedWriter()?.use { writer ->
+                    writer.write(labels.toString())
+                } ?: throw IllegalStateException("openOutputStream txt failed")
+
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Сохранено в Downloads/AiResistor_Dataset: $imageName",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                Log.e("AiResistor", "Dataset save failed", e)
+                runOnUiThread {
+                    Toast.makeText(this, "Ошибка сохранения датасета", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                savedCrop?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                if (!frame.isRecycled) frame.recycle()
+            }
+        }.start()
     }
 
     /**
