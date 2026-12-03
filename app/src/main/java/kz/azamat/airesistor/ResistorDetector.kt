@@ -238,7 +238,7 @@ class ResistorDetector private constructor(context: Context) {
         return try {
             inputBuffer.rewind()
 
-            val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
+            val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
             val pixels = IntArray(inputSize * inputSize)
             scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
             // RGB -> float32 [0..1], порядок каналов R, G, B.

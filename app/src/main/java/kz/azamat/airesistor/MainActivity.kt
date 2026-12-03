@@ -175,6 +175,15 @@ class MainActivity : AppCompatActivity() {
             imageAnalysis.setAnalyzer(executor) { proxy ->
                 var bitmap: Bitmap? = null
                 try {
+                    // FPS подсчёт (сглаженный, через elapsedRealtime) в начале кадра.
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (lastFrameTimeMs > 0L) {
+                        val dt = (nowMs - lastFrameTimeMs).coerceAtLeast(1L)
+                        val instantFps = 1000f / dt
+                        smoothFps = if (smoothFps == 0f) instantFps else (smoothFps * 0.8f + instantFps * 0.2f)
+                    }
+                    lastFrameTimeMs = nowMs
+
                     bitmap = proxyToBitmap(proxy, reuseBitmap)
                     if (bitmap != null) {
                         reuseBitmap = bitmap
@@ -191,15 +200,6 @@ class MainActivity : AppCompatActivity() {
                     if (rotatedBitmap != bitmap) {
                         bitmap.recycle()
                     }
-
-                    // FPS подсчёт (сглаженный, через elapsedRealtime).
-                    val nowMs = SystemClock.elapsedRealtime()
-                    if (lastFrameTimeMs > 0L) {
-                        val dt = (nowMs - lastFrameTimeMs).coerceAtLeast(1L)
-                        val instantFps = 1000f / dt
-                        smoothFps = if (smoothFps == 0f) instantFps else (smoothFps * 0.8f + instantFps * 0.2f)
-                    }
-                    lastFrameTimeMs = nowMs
 
                     val detector = ResistorDetector.get(this@MainActivity)
                     val results = detector.detect(rotatedBitmap)
