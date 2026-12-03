@@ -11,6 +11,8 @@ import kotlin.math.max
 import kotlin.math.min
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.Tensor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Одна найденная цветная полоска.
@@ -66,12 +68,10 @@ class ResistorDetector private constructor(context: Context) {
     private lateinit var outTensor: Tensor
     private lateinit var outShape: IntArray
 
-    private val d0: Int
-    private val d1: Int
-    private val d2: Int
-    private val output3D: Array<Array<FloatArray>>
-
-    // 12 классов в том же порядке, что и на выходе модели.
+    private val numChannels: Int
+    private val numBoxes: Int
+    private val isChannelsFirst: Boolean
+    private val outputArray: FloatArray
 
     // 12 классов в том же порядке, что и на выходе модели.
     private val classNames = listOf(
@@ -143,12 +143,13 @@ class ResistorDetector private constructor(context: Context) {
         outTensor = interpreter.getOutputTensor(0)
         outShape = outTensor.shape().map { v -> v.toInt() }.toIntArray()
 
-        d0 = outShape[0]
-        d1 = outShape[1]
-        d2 = outShape[2]
-        output3D = Array(d0) { Array(d1) { FloatArray(d2) } }
+        // Определяем планировку тензора: channels-first [1, C, N] или channels-last [1, N, C].
+        isChannelsFirst = outShape[1] < outShape[2]
+        numChannels = if (isChannelsFirst) outShape[1] else outShape[2]
+        numBoxes = if (isChannelsFirst) outShape[2] else outShape[1]
+        outputArray = FloatArray(numChannels * numBoxes)
 
-        Log.d("AiResistor", "Output tensor shape: [$d0, $d1, $d2], output3D allocated")
+        Log.d("AiResistor", "Output tensor shape: [${outShape.contentToString()}], channelsFirst=$isChannelsFirst, numChannels=$numChannels, numBoxes=$numBoxes, outputArray size=${outputArray.size}")
 
         // Проверка входного тензора модели.
         val inShape = inTensor.shape().map { v -> v.toInt() }.toIntArray()
@@ -160,7 +161,6 @@ class ResistorDetector private constructor(context: Context) {
         if (inputSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
             Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,640,640,3]")
         }
-        Log.d("AiResistor", "Output tensor shape: [$d0,$d1,$d2], numElements: ${d0 * d1 * d2}")
     }
 
     private fun rect(cx: Float, cy: Float, w: Float, h: Float): RectF =
@@ -249,24 +249,19 @@ class ResistorDetector private constructor(context: Context) {
                 inputBuffer.putFloat((p and 0xFF) / 255f)          // B
             }
 
-            // Инференс через 3D float массив (избегаем проблем с ByteBuffer смещением).
-            interpreter.run(inputBuffer, output3D)
+            // Инференс через плоский FloatArray (TFLite заполняет его корректно).
+            interpreter.run(inputBuffer, outputArray)
 
-            // Парсинг всех боксов с учетом планировки.
-            val os = outShape
-            if (os.size != 3 || os[0] != 1) {
-                Log.w("AiResistor", "Unexpected output tensor rank or batch: ${os.contentToString()}")
-                lastDebugInfo = "Shape:${os.contentToString()} | Ошибка: неверный ранг тензора"
+            // Парсинг всех боксов с учетом планировки тензора.
+            if (outShape.size != 3 || outShape[0] != 1) {
+                Log.w("AiResistor", "Unexpected output tensor rank or batch: ${outShape.contentToString()}")
+                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: неверный ранг тензора"
                 return emptyList()
             }
 
-            val isChannelsFirst = d1 < d2
-            val numChannels = if (isChannelsFirst) d1 else d2
-            val numBoxes = if (isChannelsFirst) d2 else d1
-
             if (numChannels < numAttrs) {
                 Log.w("AiResistor", "Too few channels: $numChannels < $numAttrs")
-                lastDebugInfo = "Shape:[$d0,$d1,$d2] | Ошибка: каналов $numChannels < $numAttrs"
+                lastDebugInfo = "Shape:[${outShape.contentToString()}] | Ошибка: каналов $numChannels < $numAttrs"
                 return emptyList()
             }
 
@@ -280,11 +275,13 @@ class ResistorDetector private constructor(context: Context) {
             var box0Bottom = 0f
 
             for (boxIdx in 0 until numBoxes) {
-                // cx, cy, w, h — первые 4 канала (чтение из output3D[0] без сдвига байтов).
-                var cx = if (isChannelsFirst) output3D[0][0][boxIdx] else output3D[0][boxIdx][0]
-                var cy = if (isChannelsFirst) output3D[0][1][boxIdx] else output3D[0][boxIdx][1]
-                var bw = if (isChannelsFirst) output3D[0][2][boxIdx] else output3D[0][boxIdx][2]
-                var bh = if (isChannelsFirst) output3D[0][3][boxIdx] else output3D[0][boxIdx][3]
+                // cx, cy, w, h — первые 4 канала.
+                // channels-first [1, C, N]:  output[channel * numBoxes + boxIdx]
+                // channels-last  [1, N, C]:  output[boxIdx * numChannels + channel]
+                var cx = if (isChannelsFirst) outputArray[0 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 0]
+                var cy = if (isChannelsFirst) outputArray[1 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 1]
+                var bw = if (isChannelsFirst) outputArray[2 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 2]
+                var bh = if (isChannelsFirst) outputArray[3 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 3]
 
                 // Нормализация ВСЕХ 4 значений: если хоть одно в пикселях (>2.0), делим все на 640f.
                 if (cx > 2.0f || cy > 2.0f || bw > 2.0f || bh > 2.0f) {
@@ -312,7 +309,7 @@ class ResistorDetector private constructor(context: Context) {
                 var bestClassIdx = -1
                 var bestScore = 0f
                 for (c in 4 until numChannels) {
-                    val score = if (isChannelsFirst) output3D[0][c][boxIdx] else output3D[0][boxIdx][c]
+                    val score = if (isChannelsFirst) outputArray[c * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + c]
                     if (score > bestScore) {
                         bestScore = score
                         bestClassIdx = c - 4
@@ -345,7 +342,7 @@ class ResistorDetector private constructor(context: Context) {
             }
 
             // Сохраняем диагностическую строку для HUD.
-            lastDebugInfo = "Shape:[$d0,$d1,$d2] | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
+            lastDebugInfo = "Shape:[${outShape.contentToString()}] | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
                 "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size} | " +
                 "Box0:(%.2f,%.2f,%.2f,%.2f)".format(box0Left, box0Top, box0Right, box0Bottom)
             Log.d("AiResistor", lastDebugInfo)
