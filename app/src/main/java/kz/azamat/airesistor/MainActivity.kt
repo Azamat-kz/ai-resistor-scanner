@@ -411,10 +411,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun measureResistors(frame: Bitmap, rects: List<RectF>): List<ResistorMeasurement> {
+    private fun measureResistors(frame: Bitmap, rects: List<RectF>): List<ResistorResult> {
         if (rects.isEmpty()) return emptyList()
         val detector = ResistorDetector.get(this)
-        val result = mutableListOf<ResistorMeasurement>()
+        val result = mutableListOf<ResistorResult>()
         rects.sortedBy { it.top }.forEachIndexed { index, rect ->
             result.add(measureOne(frame, rect, index + 1, detector))
         }
@@ -426,7 +426,7 @@ class MainActivity : AppCompatActivity() {
         located: RectF,
         index: Int,
         detector: ResistorDetector
-    ): ResistorMeasurement {
+    ): ResistorResult {
         val expanded = expandedRect(located)
         val left = (expanded.left * frame.width).toInt().coerceIn(0, frame.width - 1)
         val top = (expanded.top * frame.height).toInt().coerceIn(0, frame.height - 1)
@@ -435,7 +435,9 @@ class MainActivity : AppCompatActivity() {
         val cropW = right - left
         val cropH = bottom - top
         if (cropW < 8 || cropH < 8) {
-            return ResistorMeasurement(index, located, emptyList(), 0, null)
+            return ResistorResult(
+                index, located, emptyList(), "полос 0 — переснять", ""
+            )
         }
 
         var working: Bitmap? = null
@@ -505,15 +507,34 @@ class MainActivity : AppCompatActivity() {
                 val mapped = mapRect(band.rect)
                 band.copy(rect = mapped, cx = mapped.centerX(), cy = mapped.centerY())
             }
+            val nominalText = if (best != null) {
+                best.nominalText + toleranceSuffix(best)
+            } else {
+                "полос $bandCount — переснять"
+            }
+            val colorsText = best?.colorNames?.joinToString("-") ?: ""
 
-            return ResistorMeasurement(index, located, mappedBands, bandCount, best)
+            return ResistorResult(index, located, mappedBands, nominalText, colorsText)
         } catch (e: Exception) {
             Log.e("AiResistor", "Crop recognition failed for #$index", e)
-            return ResistorMeasurement(index, located, emptyList(), 0, null)
+            return ResistorResult(
+                index, located, emptyList(), "полос 0 — переснять", ""
+            )
         } finally {
             letterbox?.let { if (!it.isRecycled) it.recycle() }
             working?.let { if (it !== frame && !it.isRecycled) it.recycle() }
         }
+    }
+
+    private fun toleranceSuffix(result: DecodedResistor): String {
+        if (result.tolerancePercent < 0.0) return ""
+        val value = result.tolerancePercent
+        val text = when {
+            value % 1.0 == 0.0 -> String.format(Locale.US, "%.0f", value)
+            (value * 10.0) % 1.0 == 0.0 -> String.format(Locale.US, "%.1f", value)
+            else -> String.format(Locale.US, "%.2f", value)
+        }
+        return " ±$text%"
     }
 
     private fun expandedRect(rect: RectF): RectF {

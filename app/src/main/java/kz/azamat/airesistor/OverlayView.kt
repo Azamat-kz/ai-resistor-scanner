@@ -8,7 +8,6 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
-import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -25,7 +24,7 @@ class OverlayView @JvmOverloads constructor(
 
     private var stage = 1
     private var liveRects: List<RectF> = emptyList()
-    private var measurements: List<ResistorMeasurement> = emptyList()
+    private var measurements: List<ResistorResult> = emptyList()
     private var processing = false
     private var debugInfo: String = ""
     private var fps: String = ""
@@ -34,11 +33,6 @@ class OverlayView @JvmOverloads constructor(
 
     private val liveFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.rgb(0, 255, 180)
-        style = Paint.Style.STROKE
-        strokeWidth = 5f
-    }
-    private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.GREEN
         style = Paint.Style.STROKE
         strokeWidth = 5f
     }
@@ -157,7 +151,7 @@ class OverlayView @JvmOverloads constructor(
     }
 
     fun setFrozenMeasurements(
-        list: List<ResistorMeasurement>,
+        list: List<ResistorResult>,
         imageWidth: Int,
         imageHeight: Int
     ) {
@@ -253,25 +247,25 @@ class OverlayView @JvmOverloads constructor(
             return
         }
 
-        for (measurement in measurements) {
-            val frame = screenRect(measurement.rect)
+        for (res in measurements) {
+            val frame = screenRect(res.box)
             if (frame.right <= frame.left || frame.bottom <= frame.top) continue
 
-            val framePaint = when {
-                measurement.result == null -> noResultPaint
-                measurement.result.isTarget -> targetPaint
-                else -> otherPaint
+            val framePaint = if (res.nominalText.contains("переснять")) {
+                noResultPaint
+            } else {
+                otherPaint
             }
             canvas.drawRect(frame, framePaint)
 
-            for (band in measurement.bands) {
+            for (band in res.bands) {
                 val br = screenRect(band.rect)
                 if (br.right <= br.left || br.bottom <= br.top) continue
                 bandPaint.color = classColors.getOrElse(band.classIndex) { Color.YELLOW }
                 canvas.drawRect(br, bandPaint)
             }
 
-            drawMeasurementPlate(canvas, w, h, measurement, frame)
+            drawMeasurementPlate(canvas, w, h, res, frame)
         }
 
         drawSummaryCard(canvas, w, h)
@@ -281,16 +275,11 @@ class OverlayView @JvmOverloads constructor(
         canvas: Canvas,
         w: Float,
         h: Float,
-        measurement: ResistorMeasurement,
+        res: ResistorResult,
         frame: RectF
     ) {
-        val result = measurement.result
-        val title = if (result != null) {
-            "#${measurement.index}: ${result.nominalText}${toleranceSuffix(result)}"
-        } else {
-            "#${measurement.index}: полос ${measurement.bandCount} — переснять"
-        }
-        val colorsLine = if (result != null) result.colorNames.joinToString("-") else ""
+        val title = "#${res.index}: ${res.nominalText}"
+        val colorsLine = res.colorsText
 
         plateTitlePaint.textSize = 29f
         fitText(plateTitlePaint, title, w - 120f, 18f)
@@ -332,14 +321,7 @@ class OverlayView @JvmOverloads constructor(
         val lines = if (measurements.isEmpty()) {
             listOf("Резисторы не найдены")
         } else {
-            measurements.map { m ->
-                val result = m.result
-                if (result != null) {
-                    "#${m.index}: ${result.nominalText}${toleranceSuffix(result)}"
-                } else {
-                    "#${m.index}: полос ${m.bandCount} — переснять"
-                }
-            }
+            measurements.map { "#${it.index}: ${it.nominalText}" }
         }
         val lineHeight = 32f
         val cardHeight = 52f + lines.size * lineHeight + 34f
@@ -377,19 +359,6 @@ class OverlayView @JvmOverloads constructor(
         bannerSubPaint.textSize = 25f
         fitText(bannerSubPaint, sub, w - 80f, 18f)
         canvas.drawText(sub, 48f, cardTop + 90f, bannerSubPaint)
-    }
-
-    private fun toleranceSuffix(result: ResistorResult): String {
-        if (result.tolerancePercent < 0.0) return ""
-        return " ±" + formatTolerance(result.tolerancePercent) + "%"
-    }
-
-    private fun formatTolerance(value: Double): String {
-        return when {
-            value % 1.0 == 0.0 -> String.format(Locale.US, "%.0f", value)
-            (value * 10.0) % 1.0 == 0.0 -> String.format(Locale.US, "%.1f", value)
-            else -> String.format(Locale.US, "%.2f", value)
-        }
     }
 
     private fun fitText(paint: Paint, text: String, maxWidth: Float, minSize: Float) {

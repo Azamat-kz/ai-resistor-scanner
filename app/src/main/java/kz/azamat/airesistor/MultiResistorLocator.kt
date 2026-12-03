@@ -16,15 +16,6 @@ data class LocatorResult(
     val sharpness: Float
 )
 
-/** Один резистор на замороженном кадре: рамка, полосы и распознанный номинал. */
-data class ResistorMeasurement(
-    val index: Int,
-    val rect: RectF,
-    val bands: List<Band>,
-    val bandCount: Int,
-    val result: ResistorResult?
-)
-
 /**
  * Быстрый детектор корпусов резисторов по цвету на светлом фоне.
  * Работает на уменьшенной сетке 160x213, чтобы уложиться примерно в 10 мс.
@@ -205,7 +196,7 @@ class MultiResistorLocator {
                 if (colHeight[x] > maxColHeight) maxColHeight = colHeight[x]
             }
             if (maxColHeight <= 0) continue
-            val minColumnHeight = max(1, (maxColHeight * 0.40f).toInt())
+            val minColumnHeight = max(1, (maxColHeight * 0.45f).toInt())
 
             var tMinX = gridW
             var tMaxX = -1
@@ -234,7 +225,8 @@ class MultiResistorLocator {
 
             // Геометрия корпуса резистора; отсекаем шум, лист и рамку экрана.
             if (w < 0.08f || w > 0.85f || h < 0.045f || h > maxResistorHeight) continue
-            if (left < 0.02f || top < 0.02f || right > 0.98f || bottom > 0.98f) continue
+            // Отбрасываем детали, обрезанные левым/правым краем кадра.
+            if (left <= 0.015f || right >= 0.985f) continue
             val bboxArea = ((tMaxX - tMinX + 1) * (tMaxY - tMinY + 1)).toFloat()
             if (bboxArea <= 0f || trimmedCount / bboxArea < 0.30f) continue
 

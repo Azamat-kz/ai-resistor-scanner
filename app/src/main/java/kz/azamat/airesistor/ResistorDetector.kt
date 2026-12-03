@@ -34,7 +34,7 @@ data class Band(
  *
  * rect – нормализованные координаты [0..1], готовые к отрисовке поверх PreviewView.
  */
-data class ResistorResult(
+data class DecodedResistor(
     val rect: RectF,
     val bands: List<Band>, // распознанные полосы в координатах кропа
     val nominalText: String,
@@ -297,7 +297,7 @@ class ResistorDetector private constructor(context: Context) {
      * @param bitmap изображение с Preview (любого размера; ресайзится в 640x640).
      * @return результаты в нормализованных координатах [0..1], готовые для OverlayView.
      */
-    fun detect(bitmap: Bitmap): List<ResistorResult> {
+    fun detect(bitmap: Bitmap): List<DecodedResistor> {
         // Не оставляем данные прошлого кадра, если текущий кадр обработать не удалось.
         lastRawBands = emptyList()
         lastClusterSizes = emptyList()
@@ -410,7 +410,7 @@ class ResistorDetector private constructor(context: Context) {
             val clusters = cluster(kept)
             lastClusterSizes = clusters.map { it.size }
 
-            val results = mutableListOf<ResistorResult>()
+            val results = mutableListOf<DecodedResistor>()
             for (clusterBands in clusters) {
                 val finalBands = normalizeBands(clusterBands)
                 if (finalBands.size != 4 && finalBands.size != 5) continue
@@ -472,7 +472,7 @@ class ResistorDetector private constructor(context: Context) {
     }
 
     /** Сборка номинала из отсортированных полосок одного резистора. */
-    private fun buildResistor(bands: List<Band>): ResistorResult? {
+    private fun buildResistor(bands: List<Band>): DecodedResistor? {
         // Сортируем вдоль доминирующей оси. Для обычного горизонтального резистора —
         // слева направо по centerX; для вертикального — сверху вниз по centerY.
         val minX = bands.minOf { it.rect.centerX() }
@@ -516,7 +516,7 @@ class ResistorDetector private constructor(context: Context) {
         val averageConfidence = ordered.map { it.confidence.toDouble() }.average().toFloat()
         val isTarget = value in 30.0..50.0
         val rect = unionRect(ordered)
-        return ResistorResult(
+        return DecodedResistor(
             rect = rect,
             bands = ordered.toList(),
             nominalText = formatNominal(value),
