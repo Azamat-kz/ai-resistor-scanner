@@ -8,6 +8,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -112,7 +113,7 @@ class ResistorDetector private constructor(context: Context) {
     var lastDebugInfo: String = ""
         private set
 
-    /** Сырые детекции полос (до NMS и кластеризации) для отрисовки жёлтым на экране. */
+    /** Детекции полос после NMS для отрисовки жёлтым на экране (без дублей и мусорных боксов). */
     var lastRawBands: List<Band> = emptyList()
         private set
 
@@ -289,11 +290,6 @@ class ResistorDetector private constructor(context: Context) {
             var maxConfInFrame = 0f
             var rawDetections = 0
 
-            var box0Left = 0f
-            var box0Top = 0f
-            var box0Right = 0f
-            var box0Bottom = 0f
-
             for (boxIdx in 0 until numBoxes) {
                 // cx, cy, w, h — первые 4 канала.
                 // channels-first [1, C, N]:  data[channel][boxIdx]
@@ -317,13 +313,6 @@ class ResistorDetector private constructor(context: Context) {
                 val top    = (cy - bh / 2f).coerceIn(0f, 1f)
                 val right  = (cx + bw / 2f).coerceIn(0f, 1f)
                 val bottom = (cy + bh / 2f).coerceIn(0f, 1f)
-
-                if (boxIdx == 0) {
-                    box0Left = left
-                    box0Top = top
-                    box0Right = right
-                    box0Bottom = bottom
-                }
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
@@ -349,10 +338,13 @@ class ResistorDetector private constructor(context: Context) {
                 }
             }
 
-            // Сохраняем сырые полосы для визуальной отладки (жёлтые рамки на экране).
-            lastRawBands = bands.toList()
-
             val kept = nms(bands)
+            // Жёлтые рамки показываем только по прошедшим NMS детекциям, без мусорных анкоров.
+            lastRawBands = kept.toList()
+
+            // Box0 — первая реальная детекция после NMS, а не первый анкор выходного тензора.
+            val firstDetection = kept.firstOrNull()
+
             val clusters = cluster(kept)
 
             val results = mutableListOf<ResistorResult>()
@@ -363,9 +355,18 @@ class ResistorDetector private constructor(context: Context) {
             }
 
             // Сохраняем диагностическую строку для HUD.
-            lastDebugInfo = "Shape:[${outShape.contentToString()}] | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
+            val box0Text = if (firstDetection != null) {
+                val r = firstDetection.rect
+                "Box0:(%.2f,%.2f,%.2f,%.2f)".format(
+                    Locale.US, r.left, r.top, r.right, r.bottom
+                )
+            } else {
+                "Box0:none"
+            }
+            lastDebugInfo = "Shape:[${outShape.contentToString()}] | " +
+                "MaxConf:${"%.2f".format(Locale.US, maxConfInFrame)} | " +
                 "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size} | " +
-                "Box0:(%.2f,%.2f,%.2f,%.2f)".format(box0Left, box0Top, box0Right, box0Bottom)
+                box0Text
             Log.d("AiResistor", lastDebugInfo)
 
             results

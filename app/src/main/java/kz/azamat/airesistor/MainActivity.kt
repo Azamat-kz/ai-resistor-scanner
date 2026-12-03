@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -28,6 +29,9 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.ShortcutInfoCompat
+import androidx.core.content.pm.ShortcutManagerCompat
+import androidx.core.graphics.drawable.IconCompat
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -92,6 +96,8 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_main)
 
+        requestHomeScreenShortcutOnce()
+
         previewView = findViewById(R.id.previewView)
         overlayView = findViewById(R.id.overlayView)
         zoomSeekBar = findViewById(R.id.zoomSeekBar)
@@ -137,6 +143,31 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Закрыть") { _, _ -> }
             .setCancelable(false)
             .show()
+    }
+
+    /**
+     * Один раз просит закрепить ярлык приложения на главном экране.
+     * Флаг сохраняется, чтобы предложение не появлялось при каждом запуске.
+     */
+    private fun requestHomeScreenShortcutOnce() {
+        val prefs = getSharedPreferences("app_prefs", MODE_PRIVATE)
+        if (prefs.getBoolean("shortcut_requested", false)) return
+
+        if (ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val pinShortcutInfo = ShortcutInfoCompat.Builder(this, "airesistor_main_shortcut")
+                .setShortLabel("AiResistor")
+                .setLongLabel("AiResistor Scanner")
+                .setIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(launchIntent)
+                .build()
+
+            ShortcutManagerCompat.requestPinShortcut(this, pinShortcutInfo, null)
+            prefs.edit().putBoolean("shortcut_requested", true).apply()
+        }
     }
 
     override fun onDestroy() {
