@@ -1,0 +1,5 @@
+<resources>
+    <color name="overlay_target">#00FF00</color>
+    <color name="overlay_other">#00FFFF</color>
+    <color name="overlay_text">#FFFFFF</color>
+</resources>
