@@ -3,7 +3,7 @@ package kz.azamat.airesistor
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.ImageFormat
+
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
@@ -114,7 +114,7 @@ class MainActivity : AppCompatActivity() {
 
             val imageAnalysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageFormat.RGBA_8888)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
 
             imageAnalysis.setAnalyzer(executor) { proxy ->
@@ -151,7 +151,6 @@ class MainActivity : AppCompatActivity() {
      */
     private fun proxyToBitmap(proxy: ImageProxy): Bitmap? {
         val image = proxy.image ?: return null
-        if (image.format != ImageFormat.RGBA_8888) return null
 
         val plane = image.planes[0]
         val buffer = plane.buffer

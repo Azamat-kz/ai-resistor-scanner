@@ -199,7 +199,7 @@ class ResistorDetector private constructor(context: Context) {
         }
 
         val outTensor = interpreter.getOutputTensor(0)
-        val shape = outTensor.shape()
+        val shape = outTensor.shape().map { it.toInt() }.toIntArray()
         val total = shape.fold(1L) { acc, v -> acc * v }
         val output = FloatArray(total.toInt())
         interpreter.run(inputBuffer, arrayOf(output))
@@ -216,12 +216,12 @@ class ResistorDetector private constructor(context: Context) {
         return results
     }
 
-    private fun parseOutput(output: FloatArray, shape: LongArray): List<Band> {
+    private fun parseOutput(output: FloatArray, shape: IntArray): List<Band> {
         val bands = mutableListOf<Band>()
 
         when {
             // [1, 16, N]: атрибуты по оси 1, детекции по оси 2.
-            shape.size == 3 && shape[1].toInt() == numAttrs && shape[2].toInt() > numAttrs -> {
+            shape.size == 3 && shape[1] == numAttrs && shape[2] > numAttrs -> {
                 val count = shape[2].toInt()
                 for (i in 0 until count) {
                     val cx = output[0 * count + i]
@@ -240,7 +240,7 @@ class ResistorDetector private constructor(context: Context) {
                 }
             }
             // [1, N, 16]: детекции по оси 1, атрибуты по оси 2.
-            shape.size == 3 && shape[2].toInt() == numAttrs -> {
+            shape.size == 3 && shape[2] == numAttrs -> {
                 val count = shape[1].toInt()
                 for (i in 0 until count) {
                     val base = i * numAttrs
@@ -261,7 +261,7 @@ class ResistorDetector private constructor(context: Context) {
             }
             else -> {
                 // Фолбэк: плоский массив, считаем схему [1, N, 16].
-                val count = if (shape.size >= 2) shape[1].toInt() else 0
+                val count = if (shape.size >= 2) shape[1] else 0
                 for (i in 0 until count) {
                     val base = i * numAttrs
                     if (base + numAttrs > output.size) break
