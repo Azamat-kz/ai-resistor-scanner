@@ -86,7 +86,7 @@ class OverlayView @JvmOverloads constructor(
             color = Color.WHITE
             textSize = 20f
         }
-        val fullText = "AiResistor | $debugInfo | FPS:$fps"
+        val fullText = "AiResistor | FPS:$fps | $debugInfo"
         val textWidth = (w - 40f).coerceAtLeast(100f)
         val staticLayout = StaticLayout.Builder.obtain(
             fullText, 0, fullText.length, textPaint, textWidth.toInt()

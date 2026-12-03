@@ -281,28 +281,25 @@ class ResistorDetector private constructor(context: Context) {
 
             for (boxIdx in 0 until numBoxes) {
                 // cx, cy, w, h — первые 4 канала (чтение из output3D[0] без сдвига байтов).
-                val cx = if (isChannelsFirst) output3D[0][0][boxIdx] else output3D[0][boxIdx][0]
-                val cy = if (isChannelsFirst) output3D[0][1][boxIdx] else output3D[0][boxIdx][1]
-                val bw = if (isChannelsFirst) output3D[0][2][boxIdx] else output3D[0][boxIdx][2]
-                val bh = if (isChannelsFirst) output3D[0][3][boxIdx] else output3D[0][boxIdx][3]
+                var cx = if (isChannelsFirst) output3D[0][0][boxIdx] else output3D[0][boxIdx][0]
+                var cy = if (isChannelsFirst) output3D[0][1][boxIdx] else output3D[0][boxIdx][1]
+                var bw = if (isChannelsFirst) output3D[0][2][boxIdx] else output3D[0][boxIdx][2]
+                var bh = if (isChannelsFirst) output3D[0][3][boxIdx] else output3D[0][boxIdx][3]
 
                 // Нормализация ВСЕХ 4 значений: если хоть одно в пикселях (>2.0), делим все на 640f.
-                var cxN = cx
-                var cyN = cy
-                var bwN = bw
-                var bhN = bh
                 if (cx > 2.0f || cy > 2.0f || bw > 2.0f || bh > 2.0f) {
-                    cxN = cx / 640f
-                    cyN = cy / 640f
-                    bwN = bw / 640f
-                    bhN = bh / 640f
+                    cx /= 640f
+                    cy /= 640f
+                    bw /= 640f
+                    bh /= 640f
                 }
 
                 // left/top/right/bottom в нормализованных координатах [0..1].
-                val left   = (cxN - bwN / 2f).coerceIn(0f, 1f)
-                val top    = (cyN - bhN / 2f).coerceIn(0f, 1f)
-                val right  = (cxN + bwN / 2f).coerceIn(0f, 1f)
-                val bottom = (cyN + bhN / 2f).coerceIn(0f, 1f)
+                // RectF(left, top, right, bottom) — Android принимает ПРАВУЮ и НИЖНЕЕ границы, а не размер!
+                val left   = (cx - bw / 2f).coerceIn(0f, 1f)
+                val top    = (cy - bh / 2f).coerceIn(0f, 1f)
+                val right  = (cx + bw / 2f).coerceIn(0f, 1f)
+                val bottom = (cy + bh / 2f).coerceIn(0f, 1f)
 
                 if (boxIdx == 0) {
                     box0Left = left
@@ -311,24 +308,24 @@ class ResistorDetector private constructor(context: Context) {
                     box0Bottom = bottom
                 }
 
-                // Лучший класс среди 12.
-                var bestClass = 0
+                // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
+                var bestClassIdx = -1
                 var bestScore = 0f
-                for (c in 0 until numClasses) {
-                    val s = if (isChannelsFirst) output3D[0][4 + c][boxIdx] else output3D[0][boxIdx][4 + c]
-                    if (s > bestScore) {
-                        bestScore = s
-                        bestClass = c
+                for (c in 4 until numChannels) {
+                    val score = if (isChannelsFirst) output3D[0][c][boxIdx] else output3D[0][boxIdx][c]
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestClassIdx = c - 4
                     }
                 }
 
                 if (bestScore > maxConfInFrame) maxConfInFrame = bestScore
-                if (bestScore >= confThreshold) {
+                if (bestScore >= confThreshold && bestClassIdx >= 0) {
                     rawDetections++
                     bands.add(
                         Band(
-                            bestClass, classNames[bestClass], bestScore,
-                            RectF(left, top, right, bottom), cxN, cyN
+                            bestClassIdx, classNames[bestClassIdx], bestScore,
+                            RectF(left, top, right, bottom), cx, cy
                         )
                     )
                 }
