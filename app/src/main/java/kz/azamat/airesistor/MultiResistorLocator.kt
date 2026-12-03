@@ -33,6 +33,10 @@ class MultiResistorLocator {
 
     private val gridW = 160
     private val gridH = 213
+    // Рабочая зона по вертикали: игнорируем верхние 15% и нижние 18% кадра.
+    private val roiTop = (gridH * 0.15f).toInt()
+    private val roiBottom = (gridH * 0.82f).toInt()
+    private val maxResistorHeight = 0.20f
     private val gridBitmap = Bitmap.createBitmap(gridW, gridH, Bitmap.Config.ARGB_8888)
     private val gridCanvas = Canvas(gridBitmap)
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -51,21 +55,26 @@ class MultiResistorLocator {
         gridCanvas.drawBitmap(bitmap, null, gridRect, gridPaint)
         gridBitmap.getPixels(pixels, 0, gridW, 0, 0, gridW, gridH)
 
-        val n = pixels.size
         Arrays.fill(histogram, 0)
-        for (i in 0 until n) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
-            gray[i] = lum
-            histogram[(lum * 255f).toInt().coerceIn(0, 255)]++
+        var roiPixels = 0
+        for (y in roiTop..roiBottom) {
+            val row = y * gridW
+            for (x in 0 until gridW) {
+                val i = row + x
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+                gray[i] = lum
+                histogram[(lum * 255f).toInt().coerceIn(0, 255)]++
+                roiPixels++
+            }
         }
 
-        // Оцениваем светлоту фона по верхним 15% ярких пикселей.
+        // Оцениваем светлоту фона по верхним 15% ярких пикселей внутри ROI.
         var brightCount = 0
-        val brightTarget = max(1, (n * 0.15f).toInt())
+        val brightTarget = max(1, (roiPixels * 0.15f).toInt())
         var backgroundLum = 0f
         for (bin in 255 downTo 0) {
             brightCount += histogram[bin]
@@ -79,25 +88,30 @@ class MultiResistorLocator {
             return LocatorResult(emptyList(), 0f)
         }
 
-        for (i in 0 until n) {
-            val p = pixels[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            val maxC = max(r, max(g, b))
-            val minC = min(r, min(g, b))
-            val v = maxC / 255f
-            val s = if (maxC == 0) 0f else (maxC - minC).toFloat() / maxC
+        Arrays.fill(mask, false)
+        for (y in roiTop..roiBottom) {
+            val row = y * gridW
+            for (x in 0 until gridW) {
+                val i = row + x
+                val p = pixels[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val v = maxC / 255f
+                val s = if (maxC == 0) 0f else (maxC - minC).toFloat() / maxC
 
-            // В маску корпуса попадают только насыщенные цветные пиксели.
-            // Серые проволоки, тени и бумага имеют S < 0.12 и отсекаются.
-            mask[i] = s > 0.18f && v in 0.12f..0.95f
+                // В маску корпуса попадают только насыщенные цветные пиксели.
+                // Серые проволоки, тени и бумага имеют S < 0.12 и отсекаются.
+                mask[i] = s > 0.18f && v in 0.12f..0.95f
+            }
         }
 
-        // Резкость: средний градиент яркости по соседним пикселям.
+        // Резкость: средний градиент яркости по соседним пикселям внутри ROI.
         var gradientSum = 0f
         var gradientCount = 0
-        for (y in 0 until gridH) {
+        for (y in roiTop..roiBottom) {
             val row = y * gridW
             for (x in 0 until gridW) {
                 val i = row + x
@@ -105,7 +119,7 @@ class MultiResistorLocator {
                     gradientSum += abs(gray[i + 1] - gray[i])
                     gradientCount++
                 }
-                if (y + 1 < gridH) {
+                if (y < roiBottom) {
                     gradientSum += abs(gray[i + gridW] - gray[i])
                     gradientCount++
                 }
@@ -113,17 +127,19 @@ class MultiResistorLocator {
         }
         val sharpness = if (gradientCount == 0) 0f else gradientSum / gradientCount
 
-        // Закрываем разрывы от белых/серебряных полос, чтобы корпус был одной компонентой.
+        // Закрываем разрывы от белых/серебряных полос по горизонтали,
+        // но почти не расширяемся по вертикали, чтобы не склеивать соседние резисторы.
         Arrays.fill(dilated, false)
-        val radius = 3
-        for (y in 0 until gridH) {
+        val radiusX = 3
+        val radiusY = 1
+        for (y in roiTop..roiBottom) {
             val row = y * gridW
             for (x in 0 until gridW) {
                 if (!mask[row + x]) continue
-                val y0 = max(0, y - radius)
-                val y1 = min(gridH - 1, y + radius)
-                val x0 = max(0, x - radius)
-                val x1 = min(gridW - 1, x + radius)
+                val y0 = max(roiTop, y - radiusY)
+                val y1 = min(roiBottom, y + radiusY)
+                val x0 = max(0, x - radiusX)
+                val x1 = min(gridW - 1, x + radiusX)
                 for (yy in y0..y1) {
                     val dstRow = yy * gridW
                     for (xx in x0..x1) {
@@ -135,7 +151,9 @@ class MultiResistorLocator {
 
         Arrays.fill(visited, false)
         val found = mutableListOf<RectF>()
-        for (start in 0 until n) {
+        val roiStart = roiTop * gridW
+        val roiEnd = (roiBottom + 1) * gridW
+        for (start in roiStart until roiEnd) {
             if (!dilated[start] || visited[start]) continue
 
             var head = 0
@@ -158,8 +176,8 @@ class MultiResistorLocator {
                 if (y < minY) minY = y
                 if (y > maxY) maxY = y
 
-                val y0 = max(0, y - 1)
-                val y1 = min(gridH - 1, y + 1)
+                val y0 = max(roiTop, y - 1)
+                val y1 = min(roiBottom, y + 1)
                 val x0 = max(0, x - 1)
                 val x1 = min(gridW - 1, x + 1)
                 for (yy in y0..y1) {
@@ -215,7 +233,7 @@ class MultiResistorLocator {
             val h = bottom - top
 
             // Геометрия корпуса резистора; отсекаем шум, лист и рамку экрана.
-            if (w < 0.08f || w > 0.85f || h < 0.045f || h > 0.35f) continue
+            if (w < 0.08f || w > 0.85f || h < 0.045f || h > maxResistorHeight) continue
             if (left < 0.02f || top < 0.02f || right > 0.98f || bottom > 0.98f) continue
             val bboxArea = ((tMaxX - tMinX + 1) * (tMaxY - tMinY + 1)).toFloat()
             if (bboxArea <= 0f || trimmedCount / bboxArea < 0.30f) continue
@@ -223,8 +241,62 @@ class MultiResistorLocator {
             found.add(RectF(left, top, right, bottom))
         }
 
-        // Стабильная нумерация: сверху вниз.
-        found.sortBy { it.top }
-        return LocatorResult(found, sharpness)
+        // Склеиваем только фрагменты одного горизонтального резистора, разорванные полосой.
+        val merged = mergeFragments(found)
+            .filter {
+                it.height() in 0.045f..maxResistorHeight &&
+                    it.width() in 0.08f..0.85f
+            }
+            // Стабильная нумерация: сверху вниз.
+            .sortedBy { it.top }
+        return LocatorResult(merged, sharpness)
+    }
+
+    /**
+     * Разрешает объединять фрагменты только если они лежат на одной горизонтали,
+     * почти не имеют зазора и вместе не превышают максимальную высоту резистора.
+     */
+    private fun mergeFragments(source: List<RectF>): List<RectF> {
+        val list = source.toMutableList()
+        var changed = true
+        while (changed) {
+            changed = false
+            var i = 0
+            while (i < list.size) {
+                var j = i + 1
+                var mergedHere = false
+                while (j < list.size) {
+                    val a = list[i]
+                    val b = list[j]
+                    val mergedTop = min(a.top, b.top)
+                    val mergedBottom = max(a.bottom, b.bottom)
+                    val mergedLeft = min(a.left, b.left)
+                    val mergedRight = max(a.right, b.right)
+                    val mergedHeight = mergedBottom - mergedTop
+                    val mergedWidth = mergedRight - mergedLeft
+                    val centerYDiff = abs(a.centerY() - b.centerY())
+                    val gap = when {
+                        a.right < b.left -> b.left - a.right
+                        b.right < a.left -> a.left - b.right
+                        else -> 0f
+                    }
+
+                    if (centerYDiff < 0.04f &&
+                        gap <= 0.035f &&
+                        mergedHeight <= maxResistorHeight &&
+                        mergedWidth <= 0.85f
+                    ) {
+                        list[i] = RectF(mergedLeft, mergedTop, mergedRight, mergedBottom)
+                        list.removeAt(j)
+                        changed = true
+                        mergedHere = true
+                        break
+                    }
+                    j++
+                }
+                if (!mergedHere) i++
+            }
+        }
+        return list
     }
 }

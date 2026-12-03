@@ -412,8 +412,9 @@ class ResistorDetector private constructor(context: Context) {
 
             val results = mutableListOf<ResistorResult>()
             for (clusterBands in clusters) {
-                if (clusterBands.size != 4 && clusterBands.size != 5) continue
-                val result = buildResistor(clusterBands)
+                val finalBands = normalizeBands(clusterBands)
+                if (finalBands.size != 4 && finalBands.size != 5) continue
+                val result = buildResistor(finalBands)
                 if (result != null) results.add(result)
             }
 
@@ -444,6 +445,30 @@ class ResistorDetector private constructor(context: Context) {
             lastDebugInfo = "ERR: ${e.message}\n$inInfo | $outInfo\nAt: $stack"
             emptyList()
         }
+    }
+
+    /**
+     * Нормализует количество полос до 5:
+     *  - убирает слабые ложные "blue" (корпус/блик) с уверенностью < 0.45;
+     *  - если полос всё ещё больше 5, оставляет топ-5 по уверенности;
+     *  - сортирует строго слева направо по X.
+     */
+    private fun normalizeBands(bands: List<Band>): List<Band> {
+        var finalBands = bands
+        if (finalBands.size > 5) {
+            val withoutWeakBlue = finalBands.filterNot {
+                it.className == "blue" && it.confidence < 0.45f
+            }
+            if (withoutWeakBlue.size in 4..5) {
+                finalBands = withoutWeakBlue
+            }
+        }
+        if (finalBands.size > 5) {
+            finalBands = finalBands
+                .sortedByDescending { it.confidence }
+                .take(5)
+        }
+        return finalBands.sortedBy { it.rect.centerX() }
     }
 
     /** Сборка номинала из отсортированных полосок одного резистора. */
