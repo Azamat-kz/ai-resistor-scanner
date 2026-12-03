@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.os.Bundle
 import android.util.Log
 import android.view.View
@@ -54,6 +55,11 @@ class MainActivity : AppCompatActivity() {
     private val REQUEST_CODE = 1
     private val PREFS_NAME = "AiResistorPrefs"
     private val PREFS_CRASH_KEY = "last_crash"
+
+    // FPS подсчёт.
+    private var lastFpsTime = System.currentTimeMillis()
+    private var frameCount = 0
+    private var currentFps = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Глобальный перехватчик необработанных исключений — сохраняем стектрейс до super.onCreate.
@@ -174,8 +180,31 @@ class MainActivity : AppCompatActivity() {
                         reuseBitmap = bitmap
                     }
                     if (bitmap == null) return@setAnalyzer
-                    val results = ResistorDetector.get(this@MainActivity).detect(bitmap)
-                    overlayView.post { overlayView.setResults(results) }
+
+                    // Поворот кадра под угол сенсора камеры (портретная ориентация обычно даёт 90°).
+                    val rotationDegrees = proxy.imageInfo.rotationDegrees
+                    val rotatedBitmap = if (rotationDegrees != 0) {
+                        rotateBitmap(bitmap, rotationDegrees.toFloat())
+                    } else {
+                        bitmap
+                    }
+                    if (rotatedBitmap != bitmap) {
+                        bitmap.recycle()
+                    }
+
+                    // FPS подсчёт.
+                    frameCount++
+                    val now = System.currentTimeMillis()
+                    if (now - lastFpsTime >= 1000) {
+                        currentFps = frameCount * 1000f / (now - lastFpsTime)
+                        frameCount = 0
+                        lastFpsTime = now
+                    }
+
+                    val detector = ResistorDetector.get(this@MainActivity)
+                    val results = detector.detect(rotatedBitmap)
+                    val debugInfo = detector.lastDebugInfo + " | FPS:${"%.1f".format(currentFps)}"
+                    overlayView.post { overlayView.setResults(results, debugInfo) }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)
                 } finally {
@@ -200,6 +229,11 @@ class MainActivity : AppCompatActivity() {
                 torchButton.text = getString(R.string.torch_unavailable)
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
+        val matrix = Matrix().apply { postRotate(degrees) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     /**

@@ -35,7 +35,7 @@ data class ResistorResult(
     val nominalText: String,
     val colors: List<String>, // краткие названия полос в порядке чтения
     val ohms: Double,
-    val isTarget: Boolean // true для номинала 30..50 Ом
+    val isTarget: Boolean // true для номинала 32..48 Ом
 )
 
 /**
@@ -46,8 +46,8 @@ data class ResistorResult(
  *   Выход: 12 классов по порядку: black, blue, brown, gold, green, grey,
  *          orange, purple, red, silver, white, yellow.
  *
- * Формат выхода поддерживается по умолчанию: [1, 16, N] или [1, N, 16],
- * где первые 4 атрибута — cx, cy, w, h (доли кадра), а следующие 12 — оценки классов.
+ * Формат выхода адаптивный: [1, 16, N] (channels-first) или [1, N, 16] (channels-last),
+ * где первые 4 канала — cx, cy, w, h, следующие 12 — вероятности классов.
  */
 class ResistorDetector private constructor(context: Context) {
 
@@ -86,15 +86,15 @@ class ResistorDetector private constructor(context: Context) {
         1.0,   // white   (не используется)
         1e4    // yellow  x10 000
     )
-    // Допуск, % (-1 = не применимо).
-    private val tolerancePercent = doubleArrayOf(
-        -1.0, -1.0, -1.0, 5.0, -1.0, -1.0, -1.0, -1.0, -1.0, 10.0, -1.0, -1.0
-    )
 
     private val confThreshold = 0.25f
     private val iouThreshold = 0.45f
-    // Доля от размера кадра, в рамках которой полоски объединяются в один резистор.
-    private val clusterThreshold = 0.09f
+    // Порог группировки полосок в один резистор: расстояние между центрами < 3.5 * средняя высота полосы.
+    private val clusterDistanceFactor = 3.5f
+
+    /** Последняя диагностическая строка для отображения на экране (HUD). */
+    var lastDebugInfo: String = ""
+        private set
 
     companion object {
         @Volatile private var instance: ResistorDetector? = null
@@ -154,11 +154,20 @@ class ResistorDetector private constructor(context: Context) {
         return kept
     }
 
-    /** Группировка соседних полосок в один резистор по близости центров. */
+    /**
+     * Группировка соседних полосок в один резистор по близости центров.
+     * Модель обучена только на 12 классах цветных полос (нет отдельного класса «резистор»),
+     * поэтому близкие полосы объединяются по расстоянию между центрами.
+     */
     private fun cluster(bands: List<Band>): List<List<Band>> {
         val remaining = bands.toMutableList()
         val clusters = mutableListOf<MutableList<Band>>()
-        val thr = clusterThreshold * inputSize
+        if (remaining.isEmpty()) return emptyList()
+
+        // Средняя высота полосы для определения порога группировки.
+        val avgHeight = remaining.averageOrNull { it.rect.height() } ?: 0.02f
+        val thr = avgHeight * clusterDistanceFactor
+
         while (remaining.isNotEmpty()) {
             val seed = remaining.removeAt(0)
             val cluster = mutableListOf<Band>(seed)
@@ -167,8 +176,7 @@ class ResistorDetector private constructor(context: Context) {
                 changed = false
                 for (i in remaining.indices.reversed()) {
                     val d = remaining[i]
-                    if (cluster.any { abs(it.cx - d.cx) * inputSize < thr &&
-                        abs(it.cy - d.cy) * inputSize < thr }) {
+                    if (cluster.any { abs(it.cx - d.cx) < thr && abs(it.cy - d.cy) < thr }) {
                         cluster.add(d)
                         remaining.removeAt(i)
                         changed = true
@@ -201,151 +209,111 @@ class ResistorDetector private constructor(context: Context) {
             }
 
             val outTensor = interpreter.getOutputTensor(0)
-            val shape = outTensor.shape().map { it.toInt() }.toIntArray()
-            // Защита от неверного размера выхода модели.
-            if (shape.size < 2 || shape[1] == 0 || shape.size > 3) {
-                Log.w("AiResistor", "Unexpected output tensor shape: ${shape.contentToString()}")
+            val outShape = outTensor.shape().map { it.toInt() }.toIntArray()
+            Log.d("AiResistor", "Output tensor shape: ${outShape.contentToString()}")
+
+            if (outShape.size != 3 || outShape[0] != 1) {
+                Log.w("AiResistor", "Unexpected output tensor rank or batch: ${outShape.contentToString()}")
+                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: неверный ранг тензора"
                 return emptyList()
             }
-            val total = shape.fold(1L) { acc, v -> acc * v }
+
+            // Определяем планировку тензора: channels-first [1, C, N] или channels-last [1, N, C].
+            val isChannelsFirst = outShape[1] < outShape[2]
+            val numChannels = if (isChannelsFirst) outShape[1] else outShape[2]
+            val numBoxes = if (isChannelsFirst) outShape[2] else outShape[1]
+
+            if (numChannels < numAttrs) {
+                Log.w("AiResistor", "Too few channels: $numChannels < $numAttrs")
+                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: каналов $numChannels < $numAttrs"
+                return emptyList()
+            }
+
+            val total = outShape.fold(1L) { acc, v -> acc * v }
             if (total > Int.MAX_VALUE.toLong()) {
                 Log.w("AiResistor", "Output tensor too large: $total")
+                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: тензор слишком большой"
                 return emptyList()
             }
             val output = FloatArray(total.toInt())
             interpreter.run(inputBuffer, arrayOf(output))
 
-            val bands = parseOutput(output, shape)
+            // Парсинг всех боксов с учетом планировки.
+            val bands = mutableListOf<Band>()
+            var maxConfInFrame = 0f
+            var rawDetections = 0
+
+            for (boxIdx in 0 until numBoxes) {
+                // cx, cy, w, h — первые 4 канала.
+                val cx = if (isChannelsFirst) output[0 * numBoxes + boxIdx] else output[boxIdx * numChannels + 0]
+                val cy = if (isChannelsFirst) output[1 * numBoxes + boxIdx] else output[boxIdx * numChannels + 1]
+                val w  = if (isChannelsFirst) output[2 * numBoxes + boxIdx] else output[boxIdx * numChannels + 2]
+                val h  = if (isChannelsFirst) output[3 * numBoxes + boxIdx] else output[boxIdx * numChannels + 3]
+
+                // Нормализация координат: если значения в пикселях (>2.0), делим на 640f.
+                val scale = if (cx > 2.0f || cy > 2.0f || w > 2.0f || h > 2.0f) 640f else 1.0f
+                val cxNorm = cx / scale
+                val cyNorm = cy / scale
+                val wNorm  = w / scale
+                val hNorm  = h / scale
+
+                // Лучший класс среди 12.
+                var bestClass = 0
+                var bestScore = 0f
+                for (c in 0 until numClasses) {
+                    val s = if (isChannelsFirst) output[(4 + c) * numBoxes + boxIdx] else output[boxIdx * numChannels + 4 + c]
+                    if (s > bestScore) {
+                        bestScore = s
+                        bestClass = c
+                    }
+                }
+
+                if (bestScore > maxConfInFrame) maxConfInFrame = bestScore
+                if (bestScore >= confThreshold) {
+                    rawDetections++
+                    bands.add(
+                        Band(
+                            bestClass, classNames[bestClass], bestScore,
+                            rect(cxNorm, cyNorm, wNorm, hNorm), cxNorm, cyNorm
+                        )
+                    )
+                }
+            }
+
             val kept = nms(bands)
+            val clusters = cluster(kept)
 
             val results = mutableListOf<ResistorResult>()
-            for (cluster in cluster(kept)) {
-                if (cluster.size != 4 && cluster.size != 5) continue
-                val result = buildResistor(cluster)
+            for (clusterBands in clusters) {
+                if (clusterBands.size != 4 && clusterBands.size != 5) continue
+                val result = buildResistor(clusterBands)
                 if (result != null) results.add(result)
             }
+
+            // Сохраняем диагностическую строку для HUD.
+            lastDebugInfo = "Shape:${outShape.contentToString()} | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
+                "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size}"
+            Log.d("AiResistor", lastDebugInfo)
+
             results
         } catch (e: Exception) {
             Log.e("AiResistor", "Detector inference error", e)
+            lastDebugInfo = "Ошибка инференса: ${e.message}"
             emptyList()
         }
-    }
-
-    private fun parseOutput(output: FloatArray, shape: IntArray): List<Band> {
-        val bands = mutableListOf<Band>()
-
-        when {
-            // [1, 16, N]: атрибуты по оси 1, детекции по оси 2.
-            shape.size == 3 && shape[1] == numAttrs && shape[2] > numAttrs -> {
-                val count = shape[2].toInt()
-                val maxIdx = 3 * count + count - 1
-                if (maxIdx >= output.size) {
-                    Log.w("AiResistor", "Output array too small for [1,16,N] schema")
-                    return emptyList()
-                }
-                for (i in 0 until count) {
-                    val cx = output[0 * count + i]
-                    val cy = output[1 * count + i]
-                    val w = output[2 * count + i]
-                    val h = output[3 * count + i]
-                    val (bestClass, bestScore) = bestClass(output, count, i)
-                    if (bestScore >= confThreshold) {
-                        bands.add(
-                            Band(
-                                bestClass, classNames[bestClass], bestScore,
-                                rect(cx, cy, w, h), cx, cy
-                            )
-                        )
-                    }
-                }
-            }
-            // [1, N, 16]: детекции по оси 1, атрибуты по оси 2.
-            shape.size == 3 && shape[2] == numAttrs -> {
-                val count = shape[1].toInt()
-                val maxIdx = count * numAttrs - 1
-                if (maxIdx >= output.size) {
-                    Log.w("AiResistor", "Output array too small for [1,N,16] schema")
-                    return emptyList()
-                }
-                for (i in 0 until count) {
-                    val base = i * numAttrs
-                    val cx = output[base + 0]
-                    val cy = output[base + 1]
-                    val w = output[base + 2]
-                    val h = output[base + 3]
-                    val (bestClass, bestScore) = bestClassAt(output, base)
-                    if (bestScore >= confThreshold) {
-                        bands.add(
-                            Band(
-                                bestClass, classNames[bestClass], bestScore,
-                                rect(cx, cy, w, h), cx, cy
-                            )
-                        )
-                    }
-                }
-            }
-            else -> {
-                // Фолбэк: плоский массив, считаем схему [1, N, 16].
-                val count = if (shape.size >= 2) shape[1] else 0
-                for (i in 0 until count) {
-                    val base = i * numAttrs
-                    if (base + numAttrs > output.size) break
-                    val cx = output[base]
-                    val cy = output[base + 1]
-                    val w = output[base + 2]
-                    val h = output[base + 3]
-                    val (bestClass, bestScore) = bestClassAt(output, base)
-                    if (bestScore >= confThreshold) {
-                        bands.add(
-                            Band(
-                                bestClass, classNames[bestClass], bestScore,
-                                rect(cx, cy, w, h), cx, cy
-                            )
-                        )
-                    }
-                }
-            }
-        }
-        return bands
-    }
-
-    private fun bestClass(output: FloatArray, count: Int, i: Int): Pair<Int, Float> {
-        var bestScore = 0f
-        var bestClass = 0
-        for (c in 0 until numClasses) {
-            val s = output[(4 + c) * count + i]
-            if (s > bestScore) {
-                bestScore = s
-                bestClass = c
-            }
-        }
-        return Pair(bestClass, bestScore)
-    }
-
-    private fun bestClassAt(output: FloatArray, base: Int): Pair<Int, Float> {
-        var bestScore = 0f
-        var bestClass = 0
-        for (c in 0 until numClasses) {
-            val s = output[base + 4 + c]
-            if (s > bestScore) {
-                bestScore = s
-                bestClass = c
-            }
-        }
-        return Pair(bestClass, bestScore)
     }
 
     /** Сборка номинала из отсортированных полосок одного резистора. */
     private fun buildResistor(bands: List<Band>): ResistorResult? {
         // Определяем длинную ось и сортируем полоски вдоль неё.
-        val ordered = if (bands.map { it.rect.width() }.average() > bands.map { it.rect.height() }.average()) {
+        val ordered = if (bands.map { it.rect.width() }.averageOrNull() ?: 0f > bands.map { it.rect.height() }.averageOrNull() ?: 0f) {
             bands.sortedBy { it.rect.centerX() }
         } else {
             bands.sortedBy { it.rect.centerY() }
         }.toMutableList()
 
         // Если первая полоска — золото/серебро (допуск), читаем резистор с другого конца.
-        if (ordered.first().classIndex == 3 || ordered.first().classIndex == 9) {
+        if (ordered.isNotEmpty() && (ordered.first().classIndex == 3 || ordered.first().classIndex == 9)) {
             ordered.reverse()
         }
 
@@ -357,7 +325,6 @@ class ResistorDetector private constructor(context: Context) {
         if (d1 < 0 || d2 < 0) return null
 
         val multIdx = ordered[size - 2].classIndex
-        val tolIdx = ordered[size - 1].classIndex
         val m = multiplier[multIdx]
         if (m <= 0) return null
 

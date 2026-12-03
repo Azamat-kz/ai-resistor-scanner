@@ -12,6 +12,9 @@ import android.view.View
  *
  * Ярко-зелёная рамка — номинал в целевом диапазоне 32..48 Ом,
  * голубая — все остальные.
+ *
+ * В верхней части экрана всегда рисуется техническая плашка (HUD) с формой тензора,
+ * max confidence, количеством боксов и FPS — для отладки работы нейросети на устройстве.
  */
 class OverlayView @JvmOverloads constructor(
     context: Context,
@@ -20,6 +23,8 @@ class OverlayView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private var results: List<ResistorResult> = emptyList()
+    private var debugInfo: String = ""
+    private var fps: String = ""
 
     private val targetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.GREEN // ярко-зелёный для целевого диапазона
@@ -37,8 +42,24 @@ class OverlayView @JvmOverloads constructor(
         setShadowLayer(4f, 2f, 2f, Color.BLACK) // читаемость поверх любого фона
     }
 
-    fun setResults(list: List<ResistorResult>?) {
+    /** Плашка диагностики вверху экрана. */
+    private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 0, 0, 0) // чёрная полупрозрачная
+    }
+    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 24f
+        setShadowLayer(2f, 1f, 1f, Color.BLACK)
+    }
+
+    fun setResults(list: List<ResistorResult>?, debug: String?) {
         results = list ?: emptyList()
+        debugInfo = debug ?: ""
+        invalidate()
+    }
+
+    fun setFps(fpsText: String) {
+        fps = fpsText
         invalidate()
     }
 
@@ -47,6 +68,13 @@ class OverlayView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w == 0f || h == 0f) return
+
+        // === ВСЕГДА рисуем диагностическую плашку вверху экрана ===
+        val hudY = 80f
+        val hudHeight = 40f
+        canvas.drawRect(0f, hudY, w, hudY + hudHeight, hudPaint)
+        val hudText = "AiResistor | $debugInfo | FPS:$fps"
+        canvas.drawText(hudText, 16f, hudY + hudHeight - 8f, hudTextPaint)
 
         for (res in results) {
             try {
@@ -63,7 +91,7 @@ class OverlayView @JvmOverloads constructor(
 
                 val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
                     (if (res.isTarget) " ЦЕЛЬ" else "")
-                canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
+                canvas.drawText(label, left, maxOf(top - 8f, 14f + hudHeight), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент, не падаем целиком
             }
