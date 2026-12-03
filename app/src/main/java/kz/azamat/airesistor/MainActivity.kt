@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.widget.Button
@@ -56,10 +57,9 @@ class MainActivity : AppCompatActivity() {
     private val PREFS_NAME = "AiResistorPrefs"
     private val PREFS_CRASH_KEY = "last_crash"
 
-    // FPS подсчёт.
-    private var lastFpsTime = System.currentTimeMillis()
-    private var frameCount = 0
-    private var currentFps = 0f
+    // FPS подсчёт (сглаженный, через elapsedRealtime).
+    private var lastFrameTimeMs = 0L
+    private var smoothFps = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Глобальный перехватчик необработанных исключений — сохраняем стектрейс до super.onCreate.
@@ -192,19 +192,20 @@ class MainActivity : AppCompatActivity() {
                         bitmap.recycle()
                     }
 
-                    // FPS подсчёт.
-                    frameCount++
-                    val now = System.currentTimeMillis()
-                    if (now - lastFpsTime >= 1000) {
-                        currentFps = frameCount * 1000f / (now - lastFpsTime)
-                        frameCount = 0
-                        lastFpsTime = now
+                    // FPS подсчёт (сглаженный, через elapsedRealtime).
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (lastFrameTimeMs > 0L) {
+                        val dt = (nowMs - lastFrameTimeMs).coerceAtLeast(1L)
+                        val instantFps = 1000f / dt
+                        smoothFps = if (smoothFps == 0f) instantFps else (smoothFps * 0.8f + instantFps * 0.2f)
                     }
+                    lastFrameTimeMs = nowMs
 
                     val detector = ResistorDetector.get(this@MainActivity)
                     val results = detector.detect(rotatedBitmap)
-                    val debugInfo = detector.lastDebugInfo + " | FPS:${"%.1f".format(currentFps)}"
+                    val debugInfo = detector.lastDebugInfo
                     overlayView.post { overlayView.setResults(results, debugInfo, detector.lastRawBands) }
+                    overlayView.post { overlayView.setFps("${"%.1f".format(smoothFps)}") }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)
                 } finally {

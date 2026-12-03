@@ -98,7 +98,7 @@ class ResistorDetector private constructor(context: Context) {
         1e4    // yellow  x10 000
     )
 
-    private val confThreshold = 0.25f
+    private val confThreshold = 0.15f
     private val iouThreshold = 0.45f
     // Порог группировки полосок в один резистор: расстояние между центрами < 3.5 * средняя высота полосы.
     private val clusterDistanceFactor = 3.5f
@@ -280,19 +280,42 @@ class ResistorDetector private constructor(context: Context) {
             var maxConfInFrame = 0f
             var rawDetections = 0
 
+            var box0Left = 0f
+            var box0Top = 0f
+            var box0Right = 0f
+            var box0Bottom = 0f
+
             for (boxIdx in 0 until numBoxes) {
                 // cx, cy, w, h — первые 4 канала.
                 val cx = if (isChannelsFirst) outputArray[0 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 0]
                 val cy = if (isChannelsFirst) outputArray[1 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 1]
-                val w  = if (isChannelsFirst) outputArray[2 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 2]
-                val h  = if (isChannelsFirst) outputArray[3 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 3]
+                val bw = if (isChannelsFirst) outputArray[2 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 2]
+                val bh = if (isChannelsFirst) outputArray[3 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 3]
 
-                // Нормализация координат: если значения в пикселях (>2.0), делим на 640f.
-                val scale = if (cx > 2.0f || cy > 2.0f || w > 2.0f || h > 2.0f) 640f else 1.0f
-                val cxNorm = cx / scale
-                val cyNorm = cy / scale
-                val wNorm  = w / scale
-                val hNorm  = h / scale
+                // Нормализация ВСЕХ 4 значений: если хоть одно в пикселях (>2.0), делим все на 640f.
+                var cxN = cx
+                var cyN = cy
+                var bwN = bw
+                var bhN = bh
+                if (cx > 2.0f || cy > 2.0f || bw > 2.0f || bh > 2.0f) {
+                    cxN = cx / 640f
+                    cyN = cy / 640f
+                    bwN = bw / 640f
+                    bhN = bh / 640f
+                }
+
+                // left/top/right/bottom в нормализованных координатах [0..1].
+                val left   = (cxN - bwN / 2f).coerceIn(0f, 1f)
+                val top    = (cyN - bhN / 2f).coerceIn(0f, 1f)
+                val right  = (cxN + bwN / 2f).coerceIn(0f, 1f)
+                val bottom = (cyN + bhN / 2f).coerceIn(0f, 1f)
+
+                if (boxIdx == 0) {
+                    box0Left = left
+                    box0Top = top
+                    box0Right = right
+                    box0Bottom = bottom
+                }
 
                 // Лучший класс среди 12.
                 var bestClass = 0
@@ -311,7 +334,7 @@ class ResistorDetector private constructor(context: Context) {
                     bands.add(
                         Band(
                             bestClass, classNames[bestClass], bestScore,
-                            rect(cxNorm, cyNorm, wNorm, hNorm), cxNorm, cyNorm
+                            RectF(left, top, right, bottom), cxN, cyN
                         )
                     )
                 }
@@ -332,7 +355,8 @@ class ResistorDetector private constructor(context: Context) {
 
             // Сохраняем диагностическую строку для HUD.
             lastDebugInfo = "Shape:${os.contentToString()} | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
-                "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size}"
+                "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size} | " +
+                "Box0:(%.2f,%.2f,%.2f,%.2f)".format(box0Left, box0Top, box0Right, box0Bottom)
             Log.d("AiResistor", lastDebugInfo)
 
             results
