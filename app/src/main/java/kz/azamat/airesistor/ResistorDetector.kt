@@ -327,11 +327,10 @@ class ResistorDetector private constructor(context: Context) {
         // Определяем длинную ось и сортируем полоски вдоль неё.
         val widthAvg = bands.map { it.rect.width().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
         val heightAvg = bands.map { it.rect.height().toDouble() }.average().let { if (it.isNaN()) 0.0 else it }.toFloat()
-        val ordered = if (widthAvg > heightAvg) {
-            bands.sortedBy { it.rect.centerX() }
-        } else {
-            bands.sortedBy { it.rect.centerY() }
-        }.toMutableList()
+        val ordered = when {
+            widthAvg > heightAvg -> bands.sortedBy { it.rect.centerX() }.toMutableList()
+            else -> bands.sortedBy { it.rect.centerY() }.toMutableList()
+        }
 
         // Если первая полоска — золото/серебро (допуск), читаем резистор с другого конца.
         if (ordered.isNotEmpty() && (ordered.first().classIndex == 3 || ordered.first().classIndex == 9)) {
