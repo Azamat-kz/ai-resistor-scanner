@@ -3,6 +3,7 @@ package kz.azamat.airesistor
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Декодер номинала по цветным полосам.
@@ -29,16 +30,29 @@ object ResistorNominalDecoder {
     // orange, purple, red, silver, white, yellow.
     private val digit = intArrayOf(0, 6, 1, -1, 5, 8, 3, 7, 2, -1, 9, 4)
     private val multiplier = doubleArrayOf(
-        1.0, 1e6, 10.0, 0.1, 1e5, 1.0, 1e3, 1.0, 100.0, 0.01, 1.0, 1e4
+        1.0,   // black
+        1e6,   // blue
+        10.0,  // brown
+        0.1,   // gold
+        1e5,   // green
+        1e8,   // grey   ×100 МОм
+        1e3,   // orange
+        1e7,   // purple ×10 МОм
+        100.0, // red
+        0.01,  // silver
+        1e9,   // white  ×1 ГОм
+        1e4    // yellow
     )
     private val tolerance = doubleArrayOf(
         -1.0, 0.25, 1.0, 5.0, 0.5, 0.05, -1.0, 0.1, 2.0, 10.0, -1.0, -1.0
     )
 
-    private val e24 = doubleArrayOf(
-        1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0,
-        3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1
+    // E24 в виде мантисс: 10,11,...,91; для 5 полос — те же ×10.
+    private val e24Two = intArrayOf(
+        10, 11, 12, 13, 15, 16, 18, 20, 22, 24, 27, 30,
+        33, 36, 39, 43, 47, 51, 56, 62, 68, 75, 82, 91
     )
+    private val e24Three = e24Two.map { it * 10 }.toSet()
     private val e96 = doubleArrayOf(
         1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30,
         1.33, 1.37, 1.40, 1.43, 1.47, 1.50, 1.54, 1.58, 1.62, 1.65, 1.69, 1.74,
@@ -49,6 +63,8 @@ object ResistorNominalDecoder {
         5.62, 5.76, 5.90, 6.04, 6.19, 6.34, 6.49, 6.65, 6.81, 6.98, 7.15, 7.32,
         7.50, 7.68, 7.87, 8.06, 8.25, 8.45, 8.66, 8.87, 9.09, 9.31, 9.53, 9.76
     )
+    private val e96Three = e96.map { (it * 100).roundToInt() }.toSet()
+    private val e96Two = e96.map { (it * 10).roundToInt() }.toSet()
 
     fun decode(bands: List<Band>): DecodeResult? {
         val ordered = normalize(bands)
@@ -66,7 +82,8 @@ object ResistorNominalDecoder {
 
         val other = if (primary === forward) reverse else forward
         val alternative = if (other != null &&
-            other.value <= 10_000_000.0 &&
+            other.score > 0 &&
+            other.value <= 4_700_000.0 &&
             abs(other.value - primary.value) > max(0.01, primary.value * 1e-6)
         ) {
             other
@@ -115,30 +132,51 @@ object ResistorNominalDecoder {
     private fun decodeOne(bands: List<Band>): Candidate? {
         if (bands.size !in 4..5) return null
 
-        val d1 = digit[bands[0].classIndex]
-        val d2 = digit[bands[1].classIndex]
-        if (d1 < 0 || d2 < 0) return null
+        // Жёсткие правила IEC 60062: невалидное направление = score -100 (здесь null).
+        val firstDigit = digit[bands[0].classIndex]
+        if (firstDigit !in 1..9) return null // black/gold/silver запрещены на 1-й позиции
 
+        val secondDigit = digit[bands[1].classIndex]
+        if (secondDigit !in 0..9) return null // gold/silver запрещены на 2-й позиции
+
+        val multiplierIndex: Int
+        val mantissa: Int
         val value: Double
         if (bands.size == 4) {
-            val m = multiplier[bands[2].classIndex]
+            multiplierIndex = bands[2].classIndex
+            mantissa = firstDigit * 10 + secondDigit
+            val m = multiplier[multiplierIndex]
             if (m <= 0.0) return null
-            value = (d1 * 10 + d2) * m
+            value = mantissa * m
         } else {
-            val d3 = digit[bands[2].classIndex]
-            if (d3 < 0) return null
-            val m = multiplier[bands[3].classIndex]
+            val thirdDigit = digit[bands[2].classIndex]
+            if (thirdDigit !in 0..9) return null // gold/silver запрещены на 3-й позиции
+            multiplierIndex = bands[3].classIndex
+            mantissa = firstDigit * 100 + secondDigit * 10 + thirdDigit
+            val m = multiplier[multiplierIndex]
             if (m <= 0.0) return null
-            value = (d1 * 100 + d2 * 10 + d3) * m
+            value = mantissa * m
         }
+
+        // Последняя полоса — только стандартный цвет допуска.
+        val tol = tolerance[bands.last().classIndex]
+        if (tol < 0.0) return null
 
         if (value <= 0.0 || value > 10_000_000.0) return null
 
-        val tol = tolerance[bands.last().classIndex]
+        val inE24 = if (bands.size == 4) mantissa in e24Two else mantissa in e24Three
+        val inE96 = if (bands.size == 4) mantissa in e96Two else mantissa in e96Three
+
         var score = 0
-        if (value in 1.0..4_700_000.0) score += 4 else score += 1
-        if (tol >= 0.0) score += 2
-        if (isStandardValue(value)) score += 2
+        if (inE24) score += 10
+        if (inE96) score += 7
+
+        val extremeMultiplier = multiplierIndex == 5 || multiplierIndex == 10
+        if (!extremeMultiplier && value in 1.0..4_700_000.0) score += 5
+
+        if (bands.size == 5 && (bands.last().classIndex == 2 || bands.last().classIndex == 8)) {
+            score += 3 // brown ±1% / red ±2% для 5-полосных
+        }
 
         return Candidate(
             value = value,
@@ -146,15 +184,6 @@ object ResistorNominalDecoder {
             score = score,
             colorNames = bands.map { it.className }
         )
-    }
-
-    private fun isStandardValue(value: Double): Boolean {
-        if (value <= 0.0) return false
-        var normalized = value
-        while (normalized >= 10.0) normalized /= 10.0
-        while (normalized < 1.0) normalized *= 10.0
-        return e24.any { abs(normalized - it) <= it * 0.02 } ||
-            e96.any { abs(normalized - it) <= it * 0.01 }
     }
 
     private fun formatCandidate(candidate: Candidate): String {
