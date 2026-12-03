@@ -58,7 +58,7 @@ class OverlayView @JvmOverloads constructor(
 
             val label = "${res.nominalText} [${res.colors.joinToString("")}]" +
                 (if (res.isTarget) " ЦЕЛЬ" else "")
-            canvas.drawText(label, left, max(top - 8f, 14f), textPaint)
+            canvas.drawText(label, left, maxOf(top - 8f, 14f), textPaint)
         }
     }
 }

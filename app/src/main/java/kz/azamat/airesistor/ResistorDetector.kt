@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import org.tensorflow.lite.Interpreter
@@ -163,7 +164,7 @@ class ResistorDetector private constructor(context: Context) {
             var changed = true
             while (changed) {
                 changed = false
-                for (i in remaining.indices descending) {
+                for (i in remaining.indices.reversed()) {
                     val d = remaining[i]
                     if (cluster.any { abs(it.cx - d.cx) * inputSize < thr &&
                         abs(it.cy - d.cy) * inputSize < thr }) {
@@ -220,7 +221,7 @@ class ResistorDetector private constructor(context: Context) {
 
         when {
             // [1, 16, N]: атрибуты по оси 1, детекции по оси 2.
-            shape.size == 3 && shape[1] == numAttrs && shape[2] > numAttrs -> {
+            shape.size == 3 && shape[1].toInt() == numAttrs && shape[2].toInt() > numAttrs -> {
                 val count = shape[2].toInt()
                 for (i in 0 until count) {
                     val cx = output[0 * count + i]
@@ -239,7 +240,7 @@ class ResistorDetector private constructor(context: Context) {
                 }
             }
             // [1, N, 16]: детекции по оси 1, атрибуты по оси 2.
-            shape.size == 3 && shape[2] == numAttrs -> {
+            shape.size == 3 && shape[2].toInt() == numAttrs -> {
                 val count = shape[1].toInt()
                 for (i in 0 until count) {
                     val base = i * numAttrs

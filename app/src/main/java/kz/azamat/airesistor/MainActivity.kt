@@ -3,7 +3,7 @@ package kz.azamat.airesistor
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.media.ImageFormat
+import android.graphics.ImageFormat
 import android.os.Bundle
 import android.view.View
 import android.widget.Button
@@ -136,7 +136,7 @@ class MainActivity : AppCompatActivity() {
             )
             cameraControl = camera.cameraControl
 
-            if (camera.cameraInfo.hasFlashUnit) {
+            if (camera.cameraInfo.hasFlashUnit()) {
                 torchButton.isEnabled = true
                 torchButton.text = getString(R.string.torch_off)
             } else {
@@ -167,10 +167,10 @@ class MainActivity : AppCompatActivity() {
             val rowStart = y * rowStride
             for (x in 0 until width) {
                 val pos = rowStart + x * pixelStride
-                val r = buffer.get(pos) and 0xFF
-                val g = buffer.get(pos + 1) and 0xFF
-                val b = buffer.get(pos + 2) and 0xFF
-                val a = buffer.get(pos + 3) and 0xFF
+                val r = buffer.get(pos).toInt() and 0xFF
+                val g = buffer.get(pos + 1).toInt() and 0xFF
+                val b = buffer.get(pos + 2).toInt() and 0xFF
+                val a = buffer.get(pos + 3).toInt() and 0xFF
                 pixels[idx] = (a shl 24) or (r shl 16) or (g shl 8) or b
                 idx++
             }
