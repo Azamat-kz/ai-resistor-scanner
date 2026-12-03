@@ -11,6 +11,15 @@
         android:layout_height="match_parent"
         app:scaleType="fillCenter" />
 
+    <!-- Замороженный кадр (только в RAM, без записи на диск) -->
+    <ImageView
+        android:id="@+id/frozenImageView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="centerCrop"
+        android:visibility="gone" />
+
     <!-- Наложение с рамками и подписями поверх видео -->
     <kz.azamat.airesistor.OverlayView
         android:id="@+id/overlayView"
@@ -19,6 +28,7 @@
 
     <!-- Нижняя панель управления -->
     <LinearLayout
+        android:id="@+id/bottomControls"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
@@ -32,12 +42,40 @@
             android:max="10"
             android:progress="1" />
 
-        <Button
-            android:id="@+id/torchButton"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Фонарь: ВЫКЛ" />
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/torchButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Фонарь: ВЫКЛ" />
+
+            <Button
+                android:id="@+id/btnCapture"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:text="@string/capture" />
+        </LinearLayout>
     </LinearLayout>
+
+    <!-- Кнопка возврата к сканированию на замороженном кадре -->
+    <Button
+        android:id="@+id/btnNextResistor"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="32dp"
+        android:text="@string/next_resistor"
+        android:textSize="18sp"
+        android:visibility="gone" />
 
 </FrameLayout>

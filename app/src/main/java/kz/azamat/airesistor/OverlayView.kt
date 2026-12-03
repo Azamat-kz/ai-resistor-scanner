@@ -34,6 +34,7 @@ class OverlayView @JvmOverloads constructor(
     private var debugInfo: String = ""
     private var fps: String = ""
     private var clusterSizes: List<Int> = emptyList()
+    private var frozen: Boolean = false
     // Размеры кадра после поворота (до ресайза в модель), для корректного перевода
     // нормализованных координат 0..1 в пиксели экрана с учётом FILL_CENTER.
     private var imageWidth: Int = 640
@@ -49,11 +50,26 @@ class OverlayView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = 6f
     }
-    private val rawBandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.YELLOW // жёлтый для сырой детекции полосы
+    private val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 4f
     }
+    // Цвета классов в порядке модели: black, blue, brown, gold, green, grey,
+    // orange, purple, red, silver, white, yellow.
+    private val classColors = intArrayOf(
+        Color.rgb(70, 70, 70),       // black
+        Color.BLUE,                  // blue
+        Color.rgb(139, 69, 19),      // brown
+        Color.rgb(255, 215, 0),      // gold
+        Color.GREEN,                 // green
+        Color.GRAY,                  // grey
+        Color.rgb(255, 140, 0),      // orange
+        Color.rgb(160, 32, 240),     // purple
+        Color.RED,                   // red
+        Color.rgb(192, 192, 192),    // silver
+        Color.WHITE,                 // white
+        Color.YELLOW                 // yellow
+    )
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = 30f
@@ -94,6 +110,26 @@ class OverlayView @JvmOverloads constructor(
         textSize = 38f
         typeface = Typeface.DEFAULT_BOLD
         setShadowLayer(4f, 1f, 1f, Color.BLACK)
+    }
+    private val cardHintSmallPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(220, 220, 220)
+        textSize = 24f
+        typeface = Typeface.DEFAULT
+        setShadowLayer(3f, 1f, 1f, Color.BLACK)
+    }
+
+    fun setFrozen(value: Boolean) {
+        frozen = value
+        invalidate()
+    }
+
+    fun clear() {
+        results = emptyList()
+        rawBands = emptyList()
+        clusterSizes = emptyList()
+        debugInfo = ""
+        frozen = false
+        invalidate()
     }
 
     fun setResults(
@@ -163,7 +199,8 @@ class OverlayView @JvmOverloads constructor(
                 val screenRight = toScreenRight(rect.right.coerceIn(0f, 1f))
                 val screenBottom = toScreenBottom(rect.bottom.coerceIn(0f, 1f))
                 if (screenRight <= screenLeft || screenBottom <= screenTop) continue
-                canvas.drawRect(screenLeft, screenTop, screenRight, screenBottom, rawBandPaint)
+                bandPaint.color = classColors.getOrElse(band.classIndex) { Color.YELLOW }
+                canvas.drawRect(screenLeft, screenTop, screenRight, screenBottom, bandPaint)
                 canvas.drawText(band.className, screenLeft, maxOf(screenTop - 6f, 14f), textPaint)
             } catch (e: Exception) {
                 // Пропускаем битый элемент
@@ -203,7 +240,7 @@ class OverlayView @JvmOverloads constructor(
     private fun drawReadoutCard(canvas: Canvas, w: Float, h: Float) {
         val result = results.firstOrNull()
         val largestCluster = clusterSizes.maxOrNull() ?: 0
-        if (result == null && largestCluster == 0) return
+        if (result == null && largestCluster == 0 && !frozen) return
 
         val margin = 24f
         val left = margin
@@ -211,9 +248,11 @@ class OverlayView @JvmOverloads constructor(
         val innerPadding = 28f
         val cardBottom = h - 410f
         if (cardBottom < 200f) return
+        val maxTextWidth = right - left - innerPadding * 2
 
         if (result != null) {
-            val cardTop = cardBottom - 210f
+            val cardHeight = if (frozen) 240f else 210f
+            val cardTop = cardBottom - cardHeight
             if (cardTop < 140f) return
             canvas.drawRoundRect(left, cardTop, right, cardBottom, 24f, 24f, cardBgPaint)
 
@@ -224,8 +263,7 @@ class OverlayView @JvmOverloads constructor(
             }
             val title = result.nominalText + toleranceText
             cardNominalPaint.textSize = 60f
-            val maxTitleWidth = right - left - innerPadding * 2
-            while (cardNominalPaint.measureText(title) > maxTitleWidth &&
+            while (cardNominalPaint.measureText(title) > maxTextWidth &&
                 cardNominalPaint.textSize > 30f
             ) {
                 cardNominalPaint.textSize -= 2f
@@ -234,32 +272,52 @@ class OverlayView @JvmOverloads constructor(
 
             val colorsLine = "Полосы: " + result.colorNames.joinToString(" → ")
             cardColorsPaint.textSize = 30f
-            while (cardColorsPaint.measureText(colorsLine) > maxTitleWidth &&
+            while (cardColorsPaint.measureText(colorsLine) > maxTextWidth &&
                 cardColorsPaint.textSize > 18f
             ) {
                 cardColorsPaint.textSize -= 1f
             }
             canvas.drawText(colorsLine, left + innerPadding, cardTop + 150f, cardColorsPaint)
+
+            if (frozen) {
+                cardHintSmallPaint.textSize = 24f
+                canvas.drawText(
+                    context.getString(R.string.frozen_hint),
+                    left + innerPadding, cardTop + 200f, cardHintSmallPaint
+                )
+            }
         } else {
-            val cardTop = cardBottom - 150f
+            val cardHeight = if (frozen) 170f else 150f
+            val cardTop = cardBottom - cardHeight
             if (cardTop < 140f) return
             canvas.drawRoundRect(left, cardTop, right, cardBottom, 24f, 24f, cardBgPaint)
 
-            val title = "Полос: $largestCluster (нужно 4 или 5)"
+            val title = when {
+                largestCluster > 0 -> "Полос: $largestCluster (нужно 4 или 5)"
+                frozen -> "Кадр заморожен"
+                else -> return
+            }
             cardHintPaint.textSize = 38f
-            val maxTitleWidth = right - left - innerPadding * 2
-            while (cardHintPaint.measureText(title) > maxTitleWidth &&
+            while (cardHintPaint.measureText(title) > maxTextWidth &&
                 cardHintPaint.textSize > 22f
             ) {
                 cardHintPaint.textSize -= 1f
             }
             canvas.drawText(title, left + innerPadding, cardTop + 64f, cardHintPaint)
 
-            cardColorsPaint.textSize = 28f
-            canvas.drawText(
-                "Наведите камеру ровно на резистор",
-                left + innerPadding, cardTop + 112f, cardColorsPaint
-            )
+            if (frozen) {
+                cardHintSmallPaint.textSize = 23f
+                canvas.drawText(
+                    context.getString(R.string.frozen_hint),
+                    left + innerPadding, cardTop + 118f, cardHintSmallPaint
+                )
+            } else {
+                cardColorsPaint.textSize = 28f
+                canvas.drawText(
+                    "Наведите камеру ровно на резистор",
+                    left + innerPadding, cardTop + 112f, cardColorsPaint
+                )
+            }
         }
     }
 

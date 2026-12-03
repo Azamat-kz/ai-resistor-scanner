@@ -361,7 +361,7 @@ class ResistorDetector private constructor(context: Context) {
 
                 // Одна цветовая полоса не может занимать почти весь корпус резистора.
                 // Слишком широкий бокс — это ложное срабатывание на корпус целиком.
-                if (boxW > 0.35f) continue
+                if (boxW > 0.30f) continue
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
