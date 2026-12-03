@@ -204,7 +204,7 @@ class MainActivity : AppCompatActivity() {
                     val detector = ResistorDetector.get(this@MainActivity)
                     val results = detector.detect(rotatedBitmap)
                     val debugInfo = detector.lastDebugInfo + " | FPS:${"%.1f".format(currentFps)}"
-                    overlayView.post { overlayView.setResults(results, debugInfo) }
+                    overlayView.post { overlayView.setResults(results, debugInfo, detector.lastRawBands) }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)
                 } finally {

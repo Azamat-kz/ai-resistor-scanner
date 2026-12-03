@@ -96,6 +96,10 @@ class ResistorDetector private constructor(context: Context) {
     var lastDebugInfo: String = ""
         private set
 
+    /** Сырые детекции полос (до NMS и кластеризации) для отрисовки жёлтым на экране. */
+    var lastRawBands: List<Band> = emptyList()
+        private set
+
     companion object {
         @Volatile private var instance: ResistorDetector? = null
 
@@ -120,6 +124,18 @@ class ResistorDetector private constructor(context: Context) {
             setUseNNAPI(true)
         }
         interpreter = Interpreter(modelFile, options)
+
+        // Проверка входного тензора модели.
+        val inTensor = interpreter.getInputTensor(0)
+        val inShape = inTensor.shape().map { it.toInt() }.toIntArray()
+        val inType = inTensor.dataType()
+        Log.d("AiResistor", "Input tensor shape: ${inShape.contentToString()}, type: $inType")
+        if (inType != org.tensorflow.lite.DataType.FLOAT32) {
+            Log.w("AiResistor", "Unexpected input data type: $inType, expected FLOAT32")
+        }
+        if (inSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
+            Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,640,640,3]")
+        }
     }
 
     private fun rect(cx: Float, cy: Float, w: Float, h: Float): RectF =
@@ -279,6 +295,9 @@ class ResistorDetector private constructor(context: Context) {
                     )
                 }
             }
+
+            // Сохраняем сырые полосы для визуальной отладки (жёлтые рамки на экране).
+            lastRawBands = bands.toList()
 
             val kept = nms(bands)
             val clusters = cluster(kept)

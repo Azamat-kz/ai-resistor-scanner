@@ -12,6 +12,7 @@ import android.view.View
  *
  * Ярко-зелёная рамка — номинал в целевом диапазоне 32..48 Ом,
  * голубая — все остальные.
+ * Жёлтая тонкая рамка — сырая детекция цветной полосы нейросетью (для отладки).
  *
  * В верхней части экрана всегда рисуется техническая плашка (HUD) с формой тензора,
  * max confidence, количеством боксов и FPS — для отладки работы нейросети на устройстве.
@@ -23,6 +24,7 @@ class OverlayView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private var results: List<ResistorResult> = emptyList()
+    private var rawBands: List<Band> = emptyList()
     private var debugInfo: String = ""
     private var fps: String = ""
 
@@ -35,6 +37,11 @@ class OverlayView @JvmOverloads constructor(
         color = Color.CYAN // голубой для остальных
         style = Paint.Style.STROKE
         strokeWidth = 6f
+    }
+    private val rawBandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.YELLOW // жёлтый для сырой детекции полосы
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -52,8 +59,9 @@ class OverlayView @JvmOverloads constructor(
         setShadowLayer(2f, 1f, 1f, Color.BLACK)
     }
 
-    fun setResults(list: List<ResistorResult>?, debug: String?) {
+    fun setResults(list: List<ResistorResult>?, debug: String?, raw: List<Band>?) {
         results = list ?: emptyList()
+        rawBands = raw ?: emptyList()
         debugInfo = debug ?: ""
         invalidate()
     }
@@ -76,6 +84,23 @@ class OverlayView @JvmOverloads constructor(
         val hudText = "AiResistor | $debugInfo | FPS:$fps"
         canvas.drawText(hudText, 16f, hudY + hudHeight - 8f, hudTextPaint)
 
+        // === Рисуем сырые полосы жёлтыми тонкими рамками (отладка нейросети) ===
+        for (band in rawBands) {
+            try {
+                val rect = band.rect
+                val left = (rect.left.coerceIn(0f, 1f)) * w
+                val top = (rect.top.coerceIn(0f, 1f)) * h
+                val right = (rect.right.coerceIn(0f, 1f)) * w
+                val bottom = (rect.bottom.coerceIn(0f, 1f)) * h
+                if (right <= left || bottom <= top) continue
+                canvas.drawRect(left, top, right, bottom, rawBandPaint)
+                canvas.drawText(band.className, left, maxOf(top - 6f, 14f + hudHeight), textPaint)
+            } catch (e: Exception) {
+                // Пропускаем битый элемент
+            }
+        }
+
+        // === Рисуем итоговые рамки резисторов ===
         for (res in results) {
             try {
                 val rect = res.rect ?: continue
