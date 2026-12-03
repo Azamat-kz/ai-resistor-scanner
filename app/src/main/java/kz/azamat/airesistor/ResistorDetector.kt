@@ -6,6 +6,8 @@ import android.graphics.RectF
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -59,6 +61,14 @@ class ResistorDetector private constructor(context: Context) {
     private val inputBuffer =
         java.nio.ByteBuffer.allocateDirect(1 * inputSize * inputSize * 3 * 4)
             .order(java.nio.ByteOrder.nativeOrder())
+
+    /** Входной и выходной тензоры модели (инициализируются в init). */
+    private lateinit var inTensor: Interpreter.Tensor
+    private lateinit var outTensor: Interpreter.Tensor
+    private lateinit var outShape: LongArray
+    private lateinit var outNumElements: Long
+    private lateinit var outputBuffer: ByteBuffer
+    private lateinit var outputArray: FloatArray
 
     // 12 классов в том же порядке, что и на выходе модели.
     private val classNames = listOf(
@@ -125,8 +135,15 @@ class ResistorDetector private constructor(context: Context) {
         }
         interpreter = Interpreter(modelFile, options)
 
+        // Сохраняем ссылки на входной и выходной тензоры как поля класса.
+        inTensor = interpreter.getInputTensor(0)
+        outTensor = interpreter.getOutputTensor(0)
+        outShape = outTensor.shape()
+        outNumElements = outShape.reduce { acc, i -> acc * i }
+        outputBuffer = ByteBuffer.allocateDirect(outTensor.numBytes()).order(ByteOrder.nativeOrder())
+        outputArray = FloatArray(outNumElements.toInt())
+
         // Проверка входного тензора модели.
-        val inTensor = interpreter.getInputTensor(0)
         val inShape = inTensor.shape().map { it.toInt() }.toIntArray()
         val inType = inTensor.dataType()
         Log.d("AiResistor", "Input tensor shape: ${inShape.contentToString()}, type: $inType")
@@ -136,6 +153,7 @@ class ResistorDetector private constructor(context: Context) {
         if (inputSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
             Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,640,640,3]")
         }
+        Log.d("AiResistor", "Output tensor shape: ${outShape.contentToString()}, numElements: $outNumElements")
     }
 
     private fun rect(cx: Float, cy: Float, w: Float, h: Float): RectF =
@@ -211,7 +229,8 @@ class ResistorDetector private constructor(context: Context) {
      */
     fun detect(bitmap: Bitmap): List<ResistorResult> {
         return try {
-            inputBuffer.clear()
+            inputBuffer.rewind()
+            outputBuffer.rewind()
 
             val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, false)
             val pixels = IntArray(inputSize * inputSize)
@@ -224,47 +243,48 @@ class ResistorDetector private constructor(context: Context) {
                 inputBuffer.putFloat((p and 0xFF) / 255f)          // B
             }
 
-            val outTensor = interpreter.getOutputTensor(0)
-            val outShape = outTensor.shape().map { it.toInt() }.toIntArray()
-            Log.d("AiResistor", "Output tensor shape: ${outShape.contentToString()}")
+            // Инференс с поддержкой одного или нескольких выходных тензоров.
+            if (interpreter.outputTensorCount == 1) {
+                interpreter.run(inputBuffer, outputBuffer)
+            } else {
+                val outputs = mutableMapOf<Int, Any>(0 to outputBuffer)
+                for (i in 1 until interpreter.outputTensorCount) {
+                    val t = interpreter.getOutputTensor(i)
+                    outputs[i] = ByteBuffer.allocateDirect(t.numBytes()).order(ByteOrder.nativeOrder())
+                }
+                interpreter.runForMultipleInputsOutputs(arrayOf(inputBuffer), outputs)
+            }
+            outputBuffer.rewind()
+            outputBuffer.asFloatBuffer().get(outputArray)
 
-            if (outShape.size != 3 || outShape[0] != 1) {
-                Log.w("AiResistor", "Unexpected output tensor rank or batch: ${outShape.contentToString()}")
-                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: неверный ранг тензора"
+            // Парсинг всех боксов с учетом планировки.
+            val os = outShape
+            if (os.size != 3 || os[0] != 1) {
+                Log.w("AiResistor", "Unexpected output tensor rank or batch: ${os.contentToString()}")
+                lastDebugInfo = "Shape:${os.contentToString()} | Ошибка: неверный ранг тензора"
                 return emptyList()
             }
 
-            // Определяем планировку тензора: channels-first [1, C, N] или channels-last [1, N, C].
-            val isChannelsFirst = outShape[1] < outShape[2]
-            val numChannels = if (isChannelsFirst) outShape[1] else outShape[2]
-            val numBoxes = if (isChannelsFirst) outShape[2] else outShape[1]
+            val isChannelsFirst = os[1] < os[2]
+            val numChannels = if (isChannelsFirst) os[1].toInt() else os[2].toInt()
+            val numBoxes = if (isChannelsFirst) os[2].toInt() else os[1].toInt()
 
             if (numChannels < numAttrs) {
                 Log.w("AiResistor", "Too few channels: $numChannels < $numAttrs")
-                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: каналов $numChannels < $numAttrs"
+                lastDebugInfo = "Shape:${os.contentToString()} | Ошибка: каналов $numChannels < $numAttrs"
                 return emptyList()
             }
 
-            val total = outShape.fold(1L) { acc, v -> acc * v }
-            if (total > Int.MAX_VALUE.toLong()) {
-                Log.w("AiResistor", "Output tensor too large: $total")
-                lastDebugInfo = "Shape:${outShape.contentToString()} | Ошибка: тензор слишком большой"
-                return emptyList()
-            }
-            val output = FloatArray(total.toInt())
-            interpreter.run(inputBuffer, arrayOf(output))
-
-            // Парсинг всех боксов с учетом планировки.
             val bands = mutableListOf<Band>()
             var maxConfInFrame = 0f
             var rawDetections = 0
 
             for (boxIdx in 0 until numBoxes) {
                 // cx, cy, w, h — первые 4 канала.
-                val cx = if (isChannelsFirst) output[0 * numBoxes + boxIdx] else output[boxIdx * numChannels + 0]
-                val cy = if (isChannelsFirst) output[1 * numBoxes + boxIdx] else output[boxIdx * numChannels + 1]
-                val w  = if (isChannelsFirst) output[2 * numBoxes + boxIdx] else output[boxIdx * numChannels + 2]
-                val h  = if (isChannelsFirst) output[3 * numBoxes + boxIdx] else output[boxIdx * numChannels + 3]
+                val cx = if (isChannelsFirst) outputArray[0 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 0]
+                val cy = if (isChannelsFirst) outputArray[1 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 1]
+                val w  = if (isChannelsFirst) outputArray[2 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 2]
+                val h  = if (isChannelsFirst) outputArray[3 * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 3]
 
                 // Нормализация координат: если значения в пикселях (>2.0), делим на 640f.
                 val scale = if (cx > 2.0f || cy > 2.0f || w > 2.0f || h > 2.0f) 640f else 1.0f
@@ -277,7 +297,7 @@ class ResistorDetector private constructor(context: Context) {
                 var bestClass = 0
                 var bestScore = 0f
                 for (c in 0 until numClasses) {
-                    val s = if (isChannelsFirst) output[(4 + c) * numBoxes + boxIdx] else output[boxIdx * numChannels + 4 + c]
+                    val s = if (isChannelsFirst) outputArray[(4 + c) * numBoxes + boxIdx] else outputArray[boxIdx * numChannels + 4 + c]
                     if (s > bestScore) {
                         bestScore = s
                         bestClass = c
@@ -310,14 +330,20 @@ class ResistorDetector private constructor(context: Context) {
             }
 
             // Сохраняем диагностическую строку для HUD.
-            lastDebugInfo = "Shape:${outShape.contentToString()} | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
+            lastDebugInfo = "Shape:${os.contentToString()} | MaxConf:${"%.2f".format(maxConfInFrame)} | " +
                 "Raw:$rawDetections | NMS:${kept.size} | Clusters:${clusters.size} | Res:${results.size}"
             Log.d("AiResistor", lastDebugInfo)
 
             results
         } catch (e: Exception) {
             Log.e("AiResistor", "Detector inference error", e)
-            lastDebugInfo = "Ошибка инференса: ${e.message}"
+            val inInfo = "IN:(${inTensor.shape().contentToString()}/${inTensor.dataType()})"
+            val outInfo = (0 until interpreter.outputTensorCount).joinToString("; ") { idx ->
+                val t = interpreter.getOutputTensor(idx)
+                "OUT${idx}:(${t.shape().contentToString()}/${t.dataType()})"
+            }
+            val stack = e.stackTrace.take(3).joinToString(" -> ") { "${it.fileName}:${it.lineNumber}" }
+            lastDebugInfo = "ERR: ${e.message}\n$inInfo | $outInfo\nAt: $stack"
             emptyList()
         }
     }

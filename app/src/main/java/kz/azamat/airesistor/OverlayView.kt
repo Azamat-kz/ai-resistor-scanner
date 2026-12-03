@@ -4,8 +4,12 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.util.AttributeSet
 import android.view.View
+import androidx.core.graphics.withTranslation
 
 /**
  * Наложение поверх камеры: рамки вокруг найденных резисторов и подписи nominal + цвета полосок.
@@ -77,12 +81,22 @@ class OverlayView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w == 0f || h == 0f) return
 
-        // === ВСЕГДА рисуем диагностическую плашку вверху экрана ===
-        val hudY = 80f
-        val hudHeight = 40f
-        canvas.drawRect(0f, hudY, w, hudY + hudHeight, hudPaint)
-        val hudText = "AiResistor | $debugInfo | FPS:$fps"
-        canvas.drawText(hudText, 16f, hudY + hudHeight - 8f, hudTextPaint)
+        // === ВСЕГДА рисуем диагностическую плашку вверху экрана (многострочный вывод) ===
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 20f
+        }
+        val fullText = "AiResistor | $debugInfo | FPS:$fps"
+        val textWidth = (w - 40f).coerceAtLeast(100f)
+        val staticLayout = StaticLayout.Builder.obtain(
+            fullText, 0, fullText.length, textPaint, textWidth.toInt()
+        ).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
+
+        val bgPaint = Paint().apply { color = Color.argb(210, 0, 0, 0) }
+        canvas.drawRect(10f, 85f, w - 10f, 95f + staticLayout.height + 16f, bgPaint)
+        canvas.withTranslation(20f, 93f) {
+            staticLayout.draw(this)
+        }
 
         // === Рисуем сырые полосы жёлтыми тонкими рамками (отладка нейросети) ===
         for (band in rawBands) {
