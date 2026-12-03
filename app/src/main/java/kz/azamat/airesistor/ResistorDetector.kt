@@ -133,7 +133,7 @@ class ResistorDetector private constructor(context: Context) {
         if (inType != org.tensorflow.lite.DataType.FLOAT32) {
             Log.w("AiResistor", "Unexpected input data type: $inType, expected FLOAT32")
         }
-        if (inSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
+        if (inputSize != 640 || inShape.size != 4 || inShape[1] != 640 || inShape[2] != 640 || inShape[3] != 3) {
             Log.w("AiResistor", "Unexpected input shape: ${inShape.contentToString()}, expected [1,640,640,3]")
         }
     }
