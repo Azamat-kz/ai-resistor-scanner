@@ -291,6 +291,9 @@ class ResistorDetector private constructor(context: Context) {
             var rawDetections = 0
 
             for (boxIdx in 0 until numBoxes) {
+                // ВАЖНО: bitmap уже повёрнут в MainActivity на rotationDegrees ДО ресайза в 640x640,
+                // поэтому cx/cy/w/h уже в портретной ориентации. Никаких "1f - y", смены осей
+                // или повторного поворота прямоугольника здесь быть не должно.
                 // cx, cy, w, h — первые 4 канала.
                 // channels-first [1, C, N]:  data[channel][boxIdx]
                 // channels-last  [1, N, C]:  data[boxIdx][channel]
@@ -313,6 +316,17 @@ class ResistorDetector private constructor(context: Context) {
                 val top    = (cy - bh / 2f).coerceIn(0f, 1f)
                 val right  = (cx + bw / 2f).coerceIn(0f, 1f)
                 val bottom = (cy + bh / 2f).coerceIn(0f, 1f)
+
+                // Отсекаем вырожденные боксы (нулевая площадь) и артефакты-полосы у краёв кадра.
+                // Модель иногда выдаёт "black" на весь край кадра — это не полоска резистора.
+                val boxW = right - left
+                val boxH = bottom - top
+                if (boxW <= 0.001f || boxH <= 0.001f) continue
+                val edgeVerticalStrip = boxH > 0.5f && boxW < 0.12f &&
+                    (left < 0.02f || right > 0.98f)
+                val edgeHorizontalStrip = boxW > 0.5f && boxH < 0.08f &&
+                    (top < 0.02f || bottom > 0.98f)
+                if (edgeVerticalStrip || edgeHorizontalStrip) continue
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
