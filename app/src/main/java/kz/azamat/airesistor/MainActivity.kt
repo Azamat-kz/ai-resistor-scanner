@@ -12,6 +12,8 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.Bundle
 import android.util.Log
@@ -37,16 +39,16 @@ import androidx.core.graphics.drawable.IconCompat
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Главный экран: живой сканинг номиналов резисторов.
+ * Двухэтапный сканер резисторов.
  *
- * - CameraX: Preview + ImageAnalysis (RGBA_8888).
- * - SeekBar -> плавный CameraControl.setLinearZoom.
- * - Кнопка фонаря -> CameraControl.enableTorch.
- * - Кадры передаются в ResistorDetector, результаты рисуются OverlayView.
- * - Thread.setDefaultUncaughtExceptionHandler сохраняет стектрейс в SharedPreferences
- *   и показывает его в AlertDialog при следующем запуске.
+ * Этап 1: быстрый MultiResistorLocator ищет корпуса всех резисторов на живом кадре.
+ * Этап 2: после стабилизации кадр замораживается в RAM, каждый резистор кропается,
+ *         масштабируется с сохранением пропорций и распознаётся TFLite-моделью.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -62,29 +64,35 @@ class MainActivity : AppCompatActivity() {
     private var cameraControl: CameraControl? = null
     private var torchOn = false
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    /** Переиспользуемые Bitmap, чтобы не аллоцировать память на каждый кадр (защита от OOM). */
+    private val locator = MultiResistorLocator()
+
+    /** Переиспользуемые Bitmap, чтобы не аллоцировать память на каждый кадр. */
     private var reuseBitmap: Bitmap? = null
     private var reuseRotatedBitmap: Bitmap? = null
-    /** Переиспользуемый буфер пикселей для пакетного getPixels/setPixels. */
     private var pixelBuffer = IntArray(0)
 
-    /** Замороженный кадр хранится только в оперативной памяти и никогда не пишется на диск. */
+    /** Замороженный кадр хранится только в оперативной памяти. */
     private var frozenBitmap: Bitmap? = null
     @Volatile private var isFrozen = false
     @Volatile private var pendingManualCapture = false
     @Volatile private var resumeGraceUntilNs = 0L
+
+    // Стабильность Этапа 1.
+    private var lastStableRects: List<RectF> = emptyList()
+    private var lastLocatedRects: List<RectF> = emptyList()
+    private var stableFrameCount = 0
+    private val requiredStableFrames = 2
+    private val minSharpness = 0.012f
 
     private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
     private val REQUEST_CODE = 1
     private val PREFS_NAME = "AiResistorPrefs"
     private val PREFS_CRASH_KEY = "last_crash"
 
-    // FPS подсчёт (сглаженный, через System.nanoTime()).
     private var lastFrameTimeNs = 0L
     private var smoothFps = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Глобальный перехватчик необработанных исключений — сохраняем стектрейс до super.onCreate.
         Thread.setDefaultUncaughtExceptionHandler { _, throwable ->
             val stackTrace = Log.getStackTraceString(throwable)
             val prefs: SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -92,13 +100,12 @@ class MainActivity : AppCompatActivity() {
             try {
                 runOnUiThread { showCrashDialog(stackTrace) }
             } catch (_: Exception) {
-                // UI может быть уже разрушен — игнорируем
+                // UI может быть уже разрушен.
             }
         }
 
         super.onCreate(savedInstanceState)
 
-        // Показываем диалог с предыдущим крашем, если такой был сохранён.
         val prefs: SharedPreferences = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastCrash = prefs.getString(PREFS_CRASH_KEY, null)
         if (lastCrash != null && lastCrash.isNotEmpty()) {
@@ -107,7 +114,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(R.layout.activity_main)
-
         requestHomeScreenShortcutOnce()
 
         previewView = findViewById(R.id.previewView)
@@ -119,15 +125,11 @@ class MainActivity : AppCompatActivity() {
         btnNextResistor = findViewById(R.id.btnNextResistor)
         bottomControls = findViewById(R.id.bottomControls)
 
-        // Тап по замороженному снимку (или по overlay) возвращает к сканированию.
         frozenImageView.setOnClickListener { if (isFrozen) resumeScanning() }
         overlayView.setOnClickListener { if (isFrozen) resumeScanning() }
         btnNextResistor.setOnClickListener { resumeScanning() }
-
-        // Ручной снимок: следующий кадр будет заморожен в RAM.
         btnCapture.setOnClickListener { pendingManualCapture = true }
 
-        // Системный «Назад» на замороженном кадре не закрывает приложение, а возвращает камеру.
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (isFrozen) {
@@ -139,7 +141,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Плавный зум камеры от SeekBar (0.0 .. 1.0).
         zoomSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
@@ -152,7 +153,6 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(p0: SeekBar?) {}
         })
 
-        // Переключение фонаря по кнопке.
         torchButton.setOnClickListener {
             torchOn = !torchOn
             cameraControl?.enableTorch(torchOn)
@@ -181,10 +181,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * Один раз просит закрепить ярлык приложения на главном экране.
-     * Флаг сохраняется, чтобы предложение не появлялось при каждом запуске.
-     */
     private fun requestHomeScreenShortcutOnce() {
         val prefs = getSharedPreferences("app_prefs", MODE_PRIVATE)
         if (prefs.getBoolean("shortcut_requested", false)) return
@@ -218,13 +214,12 @@ class MainActivity : AppCompatActivity() {
         reuseRotatedBitmap = null
     }
 
-    /** Освобождает замороженный кадр (только RAM). */
     private fun releaseFrozenBitmap() {
         frozenBitmap?.let { if (!it.isRecycled) it.recycle() }
         frozenBitmap = null
     }
 
-    /** Мгновенный возврат к камере: очищает снимок, overlay и снимает паузу. */
+    /** Возврат к Этапу 1: очищает замороженный кадр и overlay. */
     private fun resumeScanning() {
         pendingManualCapture = false
         frozenImageView.setImageDrawable(null)
@@ -233,52 +228,11 @@ class MainActivity : AppCompatActivity() {
         btnNextResistor.visibility = View.GONE
         bottomControls.visibility = View.VISIBLE
         overlayView.clear()
-        // Небольшая пауза, чтобы тот же резистор не заморозил кадр повторно сразу же.
-        resumeGraceUntilNs = System.nanoTime() + 1_000_000_000L
+        lastStableRects = emptyList()
+        lastLocatedRects = emptyList()
+        stableFrameCount = 0
+        resumeGraceUntilNs = System.nanoTime() + 800_000_000L
         isFrozen = false
-    }
-
-    /**
-     * Замораживает текущий кадр в RAM и показывает его с результатами распознавания.
-     * Вызывается из фонового анализатора; сам Bitmap копируется до передачи в UI.
-     */
-    private fun freezeFrame(
-        frame: Bitmap,
-        results: List<ResistorResult>,
-        debugInfo: String,
-        rawBands: List<Band>,
-        clusterSizes: List<Int>,
-        imgW: Int,
-        imgH: Int
-    ) {
-        if (isFrozen) return
-        isFrozen = true
-
-        val snapshot = try {
-            frame.copy(Bitmap.Config.ARGB_8888, false)
-        } catch (e: Exception) {
-            Log.e("AiResistor", "Freeze bitmap copy failed", e)
-            null
-        }
-        if (snapshot == null) {
-            isFrozen = false
-            return
-        }
-
-        runOnUiThread {
-            if (!isFrozen) {
-                snapshot.recycle()
-                return@runOnUiThread
-            }
-            releaseFrozenBitmap()
-            frozenBitmap = snapshot
-            frozenImageView.setImageBitmap(snapshot)
-            frozenImageView.visibility = View.VISIBLE
-            bottomControls.visibility = View.GONE
-            btnNextResistor.visibility = View.VISIBLE
-            overlayView.setFrozen(true)
-            overlayView.setResults(results, debugInfo, rawBands, imgW, imgH, clusterSizes)
-        }
     }
 
     private fun allPermissionsGranted(): Boolean =
@@ -314,13 +268,11 @@ class MainActivity : AppCompatActivity() {
                 .build()
 
             imageAnalysis.setAnalyzer(executor) { proxy ->
-                // На паузе кадры сразу закрываются и не обрабатываются.
                 if (isFrozen) {
                     proxy.close()
                     return@setAnalyzer
                 }
                 try {
-                    // Сглаженный FPS обновляется на каждом кадре по System.nanoTime().
                     val nowNs = System.nanoTime()
                     if (lastFrameTimeNs != 0L) {
                         val dtNs = nowNs - lastFrameTimeNs
@@ -338,7 +290,6 @@ class MainActivity : AppCompatActivity() {
                     val bitmap = proxyToBitmap(proxy, reuseBitmap) ?: return@setAnalyzer
                     reuseBitmap = bitmap
 
-                    // Поворот ДО ресайза в 640x640: вход модели совпадает с портретной ориентацией экрана.
                     val rotationDegrees = proxy.imageInfo.rotationDegrees
                     val frameBitmap = if (rotationDegrees != 0) {
                         rotateBitmap(bitmap, rotationDegrees.toFloat())
@@ -346,40 +297,46 @@ class MainActivity : AppCompatActivity() {
                         bitmap
                     }
 
-                    val detector = ResistorDetector.get(this@MainActivity)
-                    val results = detector.detect(frameBitmap)
-                    val debugInfo = detector.lastDebugInfo
-                    val rawBands = detector.lastRawBands
-                    val clusterSizes = detector.lastClusterSizes
+                    // Этап 1: быстрый поиск корпусов всех резисторов.
+                    val located = locator.locate(frameBitmap)
+                    val rects = located.rects
+                    lastLocatedRects = rects
+
+                    val sharpEnough = located.sharpness >= minSharpness
+                    val stable = rects.isNotEmpty() && sharpEnough &&
+                        sameRects(rects, lastStableRects)
+                    stableFrameCount = if (stable) {
+                        stableFrameCount + 1
+                    } else if (rects.isNotEmpty()) {
+                        1
+                    } else {
+                        0
+                    }
+                    lastStableRects = rects
+
                     val imgW = frameBitmap.width
                     val imgH = frameBitmap.height
                     val fpsText = "%.1f".format(Locale.US, smoothFps)
+                    val debug = "Loc:${rects.size} Sharp:${"%.3f".format(Locale.US, located.sharpness)} " +
+                        "Stable:$stableFrameCount"
 
                     val manualCapture = pendingManualCapture
                     if (manualCapture) pendingManualCapture = false
-                    // Автозахват — только для 4/5 полос со средней уверенностью >= 0.35.
-                    val autoCapture = results.any {
-                        it.colors.size in 4..5 && it.averageConfidence >= 0.35f
-                    } && System.nanoTime() >= resumeGraceUntilNs
+                    val autoCapture = stableFrameCount >= requiredStableFrames &&
+                        System.nanoTime() >= resumeGraceUntilNs
 
                     if (manualCapture || autoCapture) {
-                        // Автозахват валидного резистора или ручная кнопка «СНЯТЬ».
-                        freezeFrame(
-                            frameBitmap, results, debugInfo, rawBands, clusterSizes, imgW, imgH
-                        )
+                        freezeAndMeasure(frameBitmap, rects)
                     } else {
-                        // Обычный режим: FPS, результаты, отладочная строка и размеры кадра.
                         overlayView.post {
                             overlayView.setFps(fpsText)
-                            overlayView.setResults(
-                                results, debugInfo, rawBands, imgW, imgH, clusterSizes
-                            )
+                            overlayView.setDebugInfo(debug)
+                            overlayView.setLiveDetections(rects, imgW, imgH)
                         }
                     }
                 } catch (e: Exception) {
                     Log.e("AiResistor", "Frame processing error", e)
                 } finally {
-                    // Всегда освобождаем кадр, иначе CameraX заблокирует конвейер.
                     proxy.close()
                 }
             }
@@ -403,8 +360,221 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * Этап 2: замораживает кадр, показывает его сразу и распознаёт каждый резистор.
+     * Копии Bitmap создаются в фоновом потоке, UI обновляется через runOnUiThread.
+     */
+    private fun freezeAndMeasure(frame: Bitmap, rects: List<RectF>) {
+        if (isFrozen) return
+        isFrozen = true
+
+        val displayBitmap = try {
+            frame.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (e: Exception) {
+            Log.e("AiResistor", "Freeze display copy failed", e)
+            null
+        }
+        val workBitmap = try {
+            frame.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (e: Exception) {
+            Log.e("AiResistor", "Freeze work copy failed", e)
+            null
+        }
+        if (displayBitmap == null || workBitmap == null) {
+            displayBitmap?.recycle()
+            workBitmap?.recycle()
+            isFrozen = false
+            return
+        }
+
+        runOnUiThread {
+            if (!isFrozen) {
+                displayBitmap.recycle()
+                return@runOnUiThread
+            }
+            releaseFrozenBitmap()
+            frozenBitmap = displayBitmap
+            frozenImageView.setImageBitmap(displayBitmap)
+            frozenImageView.visibility = View.VISIBLE
+            bottomControls.visibility = View.GONE
+            btnNextResistor.visibility = View.VISIBLE
+            overlayView.setFrozenProcessing(rects, displayBitmap.width, displayBitmap.height)
+        }
+
+        val measurements = measureResistors(workBitmap, rects)
+        workBitmap.recycle()
+
+        runOnUiThread {
+            if (!isFrozen) return@runOnUiThread
+            overlayView.setFrozenMeasurements(
+                measurements, displayBitmap.width, displayBitmap.height
+            )
+        }
+    }
+
+    private fun measureResistors(frame: Bitmap, rects: List<RectF>): List<ResistorMeasurement> {
+        if (rects.isEmpty()) return emptyList()
+        val detector = ResistorDetector.get(this)
+        val result = mutableListOf<ResistorMeasurement>()
+        rects.sortedBy { it.top }.forEachIndexed { index, rect ->
+            result.add(measureOne(frame, rect, index + 1, detector))
+        }
+        return result
+    }
+
+    private fun measureOne(
+        frame: Bitmap,
+        located: RectF,
+        index: Int,
+        detector: ResistorDetector
+    ): ResistorMeasurement {
+        val expanded = expandedRect(located)
+        val left = (expanded.left * frame.width).toInt().coerceIn(0, frame.width - 1)
+        val top = (expanded.top * frame.height).toInt().coerceIn(0, frame.height - 1)
+        val right = (expanded.right * frame.width).roundToInt().coerceIn(left + 1, frame.width)
+        val bottom = (expanded.bottom * frame.height).roundToInt().coerceIn(top + 1, frame.height)
+        val cropW = right - left
+        val cropH = bottom - top
+        if (cropW < 8 || cropH < 8) {
+            return ResistorMeasurement(index, located, emptyList(), 0, null)
+        }
+
+        var working: Bitmap? = null
+        var letterbox: Bitmap? = null
+        try {
+            var current = Bitmap.createBitmap(frame, left, top, cropW, cropH)
+            working = current
+            var rotated = false
+            if (current.height > current.width * 1.2f) {
+                val rotatedBitmap = rotateCrop90(current)
+                current.recycle()
+                current = rotatedBitmap
+                working = current
+                rotated = true
+            }
+
+            val contentW = current.width
+            val contentH = current.height
+            val scale = min(640f / contentW, 640f / contentH)
+            val newW = max(1, (contentW * scale).roundToInt())
+            val newH = max(1, (contentH * scale).roundToInt())
+            val padX = (640 - newW) / 2
+            val padY = (640 - newH) / 2
+
+            val box = Bitmap.createBitmap(640, 640, Bitmap.Config.ARGB_8888)
+            letterbox = box
+            box.eraseColor(Color.rgb(245, 245, 245))
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            Canvas(box).drawBitmap(
+                current, null,
+                RectF(
+                    padX.toFloat(), padY.toFloat(),
+                    (padX + newW).toFloat(), (padY + newH).toFloat()
+                ),
+                paint
+            )
+
+            val detected = detector.detect(box)
+            val best = detected.maxByOrNull { it.rect.width() * it.rect.height() }
+            val rawBands = detector.lastRawBands
+            val bands = best?.bands ?: rawBands
+            val bandCount = best?.bands?.size
+                ?: (detector.lastClusterSizes.maxOrNull() ?: rawBands.size)
+
+            fun mapPoint(nx: Float, ny: Float): PointF {
+                val contentX = ((nx * 640f - padX) / newW).coerceIn(0f, 1f)
+                val contentY = ((ny * 640f - padY) / newH).coerceIn(0f, 1f)
+                // Обратный поворот на 90° по часовой стрелке.
+                val ox = if (rotated) contentY else contentX
+                val oy = if (rotated) 1f - contentX else contentY
+                return PointF(
+                    expanded.left + ox * expanded.width(),
+                    expanded.top + oy * expanded.height()
+                )
+            }
+
+            fun mapRect(r: RectF): RectF {
+                val p1 = mapPoint(r.left, r.top)
+                val p2 = mapPoint(r.right, r.bottom)
+                return RectF(
+                    min(p1.x, p2.x), min(p1.y, p2.y),
+                    max(p1.x, p2.x), max(p1.y, p2.y)
+                )
+            }
+
+            val mappedBands = bands.map { band ->
+                val mapped = mapRect(band.rect)
+                band.copy(rect = mapped, cx = mapped.centerX(), cy = mapped.centerY())
+            }
+
+            return ResistorMeasurement(index, located, mappedBands, bandCount, best)
+        } catch (e: Exception) {
+            Log.e("AiResistor", "Crop recognition failed for #$index", e)
+            return ResistorMeasurement(index, located, emptyList(), 0, null)
+        } finally {
+            letterbox?.let { if (!it.isRecycled) it.recycle() }
+            working?.let { if (it !== frame && !it.isRecycled) it.recycle() }
+        }
+    }
+
+    private fun expandedRect(rect: RectF): RectF {
+        val padX = rect.width() * 0.15f
+        val padY = rect.height() * 0.25f
+        return RectF(
+            (rect.left - padX).coerceIn(0f, 1f),
+            (rect.top - padY).coerceIn(0f, 1f),
+            (rect.right + padX).coerceIn(0f, 1f),
+            (rect.bottom + padY).coerceIn(0f, 1f)
+        )
+    }
+
+    private fun rotateCrop90(source: Bitmap): Bitmap {
+        val matrix = Matrix().apply { postRotate(90f) }
+        val bounds = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat())
+        matrix.mapRect(bounds)
+        matrix.postTranslate(-bounds.left, -bounds.top)
+        val rotated = Bitmap.createBitmap(
+            bounds.width().toInt().coerceAtLeast(1),
+            bounds.height().toInt().coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888
+        )
+        Canvas(rotated).drawBitmap(
+            source, matrix,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        )
+        return rotated
+    }
+
+    /**
+     * Стабильность Этапа 1: совпадает количество N >= 1 и центры боксов
+     * сместились не более чем на 0.035f. Сопоставление идёт по ближайшему центру,
+     * а не по жёстким индексам #1/#2.
+     */
+    private fun sameRects(a: List<RectF>, b: List<RectF>): Boolean {
+        if (a.isEmpty() || a.size != b.size) return false
+        val used = BooleanArray(b.size)
+        val maxDistanceSq = 0.035f * 0.035f
+        for (ra in a) {
+            var bestIndex = -1
+            var bestDistanceSq = Float.MAX_VALUE
+            for (j in b.indices) {
+                if (used[j]) continue
+                val dx = ra.centerX() - b[j].centerX()
+                val dy = ra.centerY() - b[j].centerY()
+                val distanceSq = dx * dx + dy * dy
+                if (distanceSq < bestDistanceSq) {
+                    bestDistanceSq = distanceSq
+                    bestIndex = j
+                }
+            }
+            if (bestIndex < 0 || bestDistanceSq > maxDistanceSq) return false
+            used[bestIndex] = true
+        }
+        return true
+    }
+
+    /**
      * Поворачивает кадр в отдельный переиспользуемый Bitmap.
-     * Исходный [bitmap] не освобождается — он продолжает переиспользоваться в [proxyToBitmap].
+     * Исходный [bitmap] не освобождается.
      */
     private fun rotateBitmap(bitmap: Bitmap, degrees: Float): Bitmap {
         val matrix = Matrix().apply { postRotate(degrees) }
@@ -426,14 +596,13 @@ class MainActivity : AppCompatActivity() {
             rotated.eraseColor(Color.TRANSPARENT)
         }
 
-        Canvas(rotated).drawBitmap(bitmap, matrix, null)
+        Canvas(rotated).drawBitmap(
+            bitmap, matrix,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        )
         return rotated
     }
 
-    /**
-     * Превращает кадр ImageProxy (RGBA_8888) в Bitmap.
-     * Переиспользует previousBitmap и буфер пикселей, если размеры совпадают.
-     */
     private fun proxyToBitmap(proxy: ImageProxy, previousBitmap: Bitmap?): Bitmap? {
         val image = proxy.image ?: return null
 

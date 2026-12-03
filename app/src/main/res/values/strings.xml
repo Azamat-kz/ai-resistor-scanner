@@ -4,6 +4,6 @@
     <string name="torch_off">Фонарь: ВЫКЛ</string>
     <string name="torch_unavailable">Фонарь: НЕТ</string>
     <string name="capture">СНЯТЬ</string>
-    <string name="next_resistor">СЛЕДУЮЩИЙ РЕЗИСТОР</string>
+    <string name="next_resistor">СЛЕДУЮЩИЙ ЗАМЕР</string>
     <string name="frozen_hint">Нажмите на экран или кнопку для следующего замера</string>
 </resources>

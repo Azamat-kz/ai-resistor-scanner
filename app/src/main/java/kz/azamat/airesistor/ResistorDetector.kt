@@ -36,6 +36,7 @@ data class Band(
  */
 data class ResistorResult(
     val rect: RectF,
+    val bands: List<Band>, // распознанные полосы в координатах кропа
     val nominalText: String,
     val colors: List<String>, // краткие названия полос в порядке чтения
     val colorNames: List<String>, // полные названия цветов в порядке чтения
@@ -373,7 +374,7 @@ class ResistorDetector private constructor(context: Context) {
                 val boxW = right - left
                 val boxH = bottom - top
                 if (boxW < 0.008f || boxH < 0.015f) continue
-                if (boxW > 0.14f || boxH > 0.35f) continue
+                if (boxW > 0.18f || boxH > 0.35f) continue
 
                 // Лучший класс среди 12 — каналы 4..15, индекс класса = c - 4.
                 var bestClassIdx = -1
@@ -492,6 +493,7 @@ class ResistorDetector private constructor(context: Context) {
         val rect = unionRect(ordered)
         return ResistorResult(
             rect = rect,
+            bands = ordered.toList(),
             nominalText = formatNominal(value),
             colors = ordered.map { shortNames[it.classIndex] },
             colorNames = ordered.map { it.className },
